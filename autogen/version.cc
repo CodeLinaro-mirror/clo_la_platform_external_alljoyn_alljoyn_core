@@ -25,11 +25,11 @@
 static const char product[] = "Alljoyn Library";
 static const unsigned int architecture = 2;
 static const unsigned int apiLevel = 3;
-static const unsigned int release = 2;
+static const unsigned int release = 3;
 
 
-static const char version[] = "v2.3.2";
-static const char build[] = "Alljoyn Library v2.3.2 (Built Sat Jan 21 12:22:01 UTC 2012 on sea-ajnu1010-b by seabuild - Git branch: '(no branch)' tag: 'R02.03.02c1' (+0 changes) commit ref: cb4f97c60b9344383cbae2d732a489f8d567310f)";
+static const char version[] = "v2.3.3";
+static const char build[] = "Alljoyn Library v2.3.3 (Built Wed Feb 29 01:16:49 UTC 2012 on sea-ajnu1010-c by seabuild - Git branch: '(no branch)' tag: 'R02.03.03' (+0 changes) commit ref: 2d3489299541fb6e9627cca139672eff4eea7b38)";
 
 const char * ajn::GetVersion()
 {
