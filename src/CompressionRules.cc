@@ -24,7 +24,7 @@
 #include <qcc/Util.h>
 #include <qcc/Mutex.h>
 #include <qcc/Debug.h>
-#include <Status.h>
+#include <alljoyn/Status.h>
 
 #include <alljoyn/BusAttachment.h>
 #include <alljoyn/Message.h>
@@ -73,7 +73,7 @@ uint32_t _CompressionRules::GetToken(const HeaderFields& hdrFields)
 {
     uint32_t token;
     lock.Lock(MUTEX_CONTEXT);
-    STL_NAMESPACE_PREFIX::unordered_map<const HeaderFields*, uint32_t, HdrFieldHash, HdrFieldsEq>::iterator iter = fieldMap.find(&hdrFields);
+    unordered_map<const HeaderFields*, uint32_t, HdrFieldHash, HdrFieldsEq>::iterator iter = fieldMap.find(&hdrFields);
     if (iter != fieldMap.end()) {
         token = iter->second;
     } else {

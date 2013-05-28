@@ -29,8 +29,9 @@
 
 #include <vector>
 #include <qcc/String.h>
+#include <qcc/IPAddress.h>
 #include <alljoyn/TransportMask.h>
-#include <Status.h>
+#include <alljoyn/Status.h>
 
 namespace ajn {
 
@@ -650,7 +651,7 @@ class IsAt : public ProtocolElement {
      *
      * @see SetVersion()
      */
-    TransportMask GetTransportMask(TransportMask mask) { return m_transportMask; }
+    TransportMask GetTransportMask(void) { return m_transportMask; }
 
     /**
      * @internal
@@ -1348,6 +1349,40 @@ class WhoHas : public ProtocolElement {
 
     /**
      * @internal
+     * @brief Set the transport mask of the transport sending the advertisement
+     *
+     * The IP name service protocol can be used by a number of different AllJoyn
+     * transports.  These transports may need to build a wall around their own
+     * advertisements so we provide the name service with a way to plumb the
+     * advertisements from end-to-end according to transport.
+     *
+     * It is up to higher levels to understand the contextual implications, if any,
+     * of peeking at other transports' advertisements or discovery requests.
+     *
+     * @param mask The transport mask of the object.
+     *
+     * @warning Due to an oversight, the transport mask is not actually sent in
+     * a version one who-has message.  The transport mask is carried around internally
+     * in outgoing messages, but is set to zero for incoming messages.
+     */
+    void SetTransportMask(TransportMask mask) { m_transportMask = mask; }
+
+    /**
+     * @internal
+     * @brief Get the transport mask of the transport that is sending the message.
+     *
+     * @return The transport mask of the transport that is sending the message.
+     *
+     * @see SetTransportMask()
+     *
+     * @warning Due to an oversight, the transport mask is not actually sent in
+     * a version one who-has message.  The transport mask is carried around internally
+     * in outgoing messages, but is set to zero for incoming messages.
+     */
+    TransportMask GetTransportMask(void) { return m_transportMask; }
+
+    /**
+     * @internal
      * @brief Set the protocol flag indicating that the daemon generating
      * this question is interested in hearing about daemons listening on a TCP
      * socket.
@@ -1515,6 +1550,7 @@ class WhoHas : public ProtocolElement {
 
   private:
     uint8_t m_version;
+    TransportMask m_transportMask;
     bool m_flagT;
     bool m_flagU;
     bool m_flagS;
@@ -1548,6 +1584,49 @@ class Header : public ProtocolElement {
      * @brief Destroy a name service protocol header object.
      */
     ~Header();
+
+    /**
+     * @internal
+     * @brief Set the optional destination address for the message corresponding
+     * to this header.  This is not a perfect place for this information, but it
+     * is a very convenient place.  This information is not part of the wire
+     * protocol.
+     *
+     * @param destination The destination IP address of the corresponding message.
+     */
+    void SetDestination(qcc::IPEndpoint destination) { m_destination = destination; m_destinationSet = true; }
+
+    /**
+     * @internal
+     * @brief Get the optional destination address for the message corresponding
+     * to this header.  If the destination has not been set, the result is not
+     * defined.  This is not a perfect place for this information, but it is a
+     * very convenient place.  This information is not part of the wire
+     * protocol.
+     *
+     * @return The destination IP address of the corresponding message.
+     */
+    qcc::IPEndpoint GetDestination(void) { return m_destination; }
+
+    /**
+     * @internal
+     * @brief Set the optional destination address for the message corresponding
+     * to this header.  This is not a perfect place for this information, but it
+     * is a very convenient place.  This information is not part of the wire
+     * protocol.
+     *
+     * @return The destination IP address of the corresponding message.
+     */
+    bool DestinationSet(void) { return m_destinationSet; }
+
+    /**
+     * @internal
+     * @brief Set the optional destination address for the message corresponding
+     * to this header.  This is not a perfect place for this information, but it
+     * is a very convenient place.  This information is not part of the wire
+     * protocol.
+     */
+    void ClearDestination() { m_destinationSet = false; }
 
     /**
      * @internal
@@ -1851,6 +1930,8 @@ class Header : public ProtocolElement {
   private:
     uint8_t m_version;
     uint8_t m_timer;
+    qcc::IPEndpoint m_destination;
+    bool m_destinationSet;
     uint32_t m_retries;
     uint32_t m_tick;
     std::vector<WhoHas> m_questions;

@@ -33,10 +33,11 @@
 #include <qcc/Thread.h>
 #include <qcc/Mutex.h>
 #include <qcc/Socket.h>
+#include <qcc/IfConfig.h>
 
 #include <alljoyn/TransportMask.h>
 
-#include <Status.h>
+#include <alljoyn/Status.h>
 #include <Callback.h>
 
 #include "IpNsProtocol.h"
@@ -245,6 +246,34 @@ class IpNameServiceImpl : public qcc::Thread {
                                uint32_t modulus, uint32_t retries);
 
     /**
+     * @brief Creat a virtual network interface. In normal cases WiFi-Direct
+     * creates a soft-AP for a temporary network. In some OSs like WinRT, there is
+     * no API to detect the presence of the soft-AP. Thus we need to manually create
+     * a virtual network interface for it.
+     *
+     * @param entry Contains the network interface parameters
+     *
+     * @return Status of the operation.  Returns ER_OK on success.
+     *
+     * @see qcc::IfConfig()
+     * @see qcc::IfConfigEntry
+     */
+    QStatus CreateVirtualInterface(const qcc::IfConfigEntry& entry);
+
+    /**
+     * @brief Delete a virtual network interface. In normal cases WiFi-Direct
+     * creates a soft-AP for a temporary network. Once the P2P keep-alive connection is
+     * terminated, we delete the virual network interface that represents the
+     * soft-AP.
+     *
+     * @param ifceName The virtual network interface name
+     *
+     * @return Status of the operation.  Returns ER_OK on success.
+     *
+     */
+    QStatus DeleteVirtualInterface(const qcc::String& ifceName);
+
+    /**
      * @brief Tell the name service to begin listening and transmitting
      * on the provided network interface.
      *
@@ -270,7 +299,7 @@ class IpNameServiceImpl : public qcc::Thread {
      * @see qcc::IfConfig()
      * @see qcc::IfConfigEntry
      */
-    QStatus OpenInterface(/* TransportMask transportMask, */ const qcc::String& name);
+    QStatus OpenInterface(TransportMask transportMask, const qcc::String& name);
 
     /**
      * @brief Tell the name service to begin listening and transmitting
@@ -298,7 +327,7 @@ class IpNameServiceImpl : public qcc::Thread {
      * @see qcc::IfConfig()
      * @see qcc::IfConfigEntry
      */
-    QStatus OpenInterface(/* TransportMask transportMask, */ const qcc::IPAddress& address);
+    QStatus OpenInterface(TransportMask transportMask, const qcc::IPAddress& address);
 
     /**
      * @brief Tell the name service to stop listening and transmitting
@@ -313,7 +342,7 @@ class IpNameServiceImpl : public qcc::Thread {
      *
      * @see OpenInterface
      */
-    QStatus CloseInterface(/* TransportMask transportMask, */ const qcc::String& name);
+    QStatus CloseInterface(TransportMask transportMask, const qcc::String& name);
 
     /**
      * @brief Tell the name service to stop listening and transmitting
@@ -328,7 +357,7 @@ class IpNameServiceImpl : public qcc::Thread {
      *
      * @see OpenInterface
      */
-    QStatus CloseInterface(/* TransportMask transportMask, */ const qcc::IPAddress& address);
+    QStatus CloseInterface(TransportMask transportMask, const qcc::IPAddress& address);
 
     /**
      * @brief Notify the name service that that there is or is not a listener on
@@ -374,21 +403,20 @@ class IpNameServiceImpl : public qcc::Thread {
      * concern of the name service.
      *
      * This all means that we do not need to specify the IP addresses on which
-     * the reliable and unreliable protocols are listening.  Additionally, it
-     * turns out that TCP and UDP port numbers zero are reserved by IANA and so
-     * we can use a port number of zero to indicate a non-enabled condition.
-     * This means that the enabled parameters are not required.  This means that
-     * there are five required parameters to this call instead of thirteen:
+     * the reliable and unreliable protocols are listening. This means that
+     * there are nine required parameters to this call instead of thirteen:
      *
      *     transportMask,
      *     reliableIPv4Port, reliableIPv6Port,
-     *     unreliableIPv4Port, unreliableIPv6Port
+     *     unreliableIPv4Port, unreliableIPv6Port,
+     *     enableReliableIPv4, enableReliableIPv6,
+     *     enableUnreliableIPv4, enableUnreliableIPv6
      *
      * In many cases, the transports will not support all combinations.  For
      * example, the tcp transport currently only supports reliable IPv4
      * connections, and so the call for this transport might be:
      *
-     *     Enable(TRANSPORT_TCP, 9955, 0, 0, 0);
+     *     Enable(TRANSPORT_TCP, 9955, 0, 0, 0, true, false, false, false);
      *
      * The Android Compatibility Test Suite demands that an Android phone may
      * not hold an open socket in the quiescent state.  Since we provide a
@@ -405,18 +433,32 @@ class IpNameServiceImpl : public qcc::Thread {
      *
      * @param transportMask A bitmask containing the transport handling the specified
      *     endpoints.
-     * @param reliableIPv4Port If zero, indicates this protocol is not enabled.  If
-     *     non-zero, indicates the port number of a server listening for connections.
-     * @param reliableIPv6Port If zero, indicates this protocol is not enabled.  If
-     *     non-zero, indicates the port number of a server listening for connections.
-     * @param unreliableIPv4Port If zero, indicates this protocol is not enabled.  If
-     *     non-zero, indicates the port number of a server listening for connections.
-     * @param unreliableIPv6Port If zero, indicates this protocol is not enabled.  If
-     *     non-zero, indicates the port number of a server listening for connections.
+     * @param reliableIPv4Port Indicates the port number of a server listening for
+     *     connections if enableReliableIPv4 is true
+     * @param reliableIPv6Port Indicates the port number of a server listening for
+     *     connections if enableUnreliableIPv4 is true
+     * @param unreliableIPv4Port Indicates the port number of a server listening for
+     *     connections if enableReliableIPv6 is true
+     * @param unreliableIPv6Port Indicates the port number of a server listening for
+     *     connections if enableUnreliableIPv6 is true.
+     * @param enableReliableIPv4
+     *     - true indicates this protocol is enabled.
+     *     - false indicates this protocol is not enabled.
+     * @param enableReliableIPv6
+     *     - true indicates this protocol is enabled.
+     *     - false indicates this protocol is not enabled.
+     * @param enableUnreliableIPv4
+     *     - true indicates this protocol is enabled.
+     *     - false indicates this protocol is not enabled.
+     * @param enableUnreliableIPv4
+     *     - true indicates this protocol is enabled.
+     *     - false indicates this protocol is not enabled.
      */
     QStatus Enable(TransportMask transportMask,
                    uint16_t reliableIPv4Port, uint16_t reliableIPv6Port,
-                   uint16_t unreliableIPv4Port, uint16_t unreliableIPv6Port);
+                   uint16_t unreliableIPv4Port, uint16_t unreliableIPv6Port,
+                   bool enableReliableIPv4, bool enableReliableIPv6,
+                   bool enableUnreliableIPv4, bool enableUnreliableIPv6);
 
     /**
      * @brief Ask the name service whether or not it thinks there is or is not a
@@ -499,7 +541,7 @@ class IpNameServiceImpl : public qcc::Thread {
      *
      * @return Status of the operation.  Returns ER_OK on success.
      */
-    QStatus Locate(/* TransportMask transportMask, */ const qcc::String& wkn, LocatePolicy policy = ALWAYS_RETRY);
+    QStatus FindAdvertisedName(TransportMask transportMask, const qcc::String& wkn, LocatePolicy policy = ALWAYS_RETRY);
 
     /**
      * @brief Set the Callback for notification of discovery events.
@@ -570,9 +612,19 @@ class IpNameServiceImpl : public qcc::Thread {
      * legal and reasonable situation.
      *
      * @param[in] cb the Callback pointer.
+     *
+     * @return Status of the operation.  Returns ER_OK on success.
      */
-    void SetCallback( /* TransportMask transportMask, */
-        Callback<void, const qcc::String&, const qcc::String&, std::vector<qcc::String>&, uint8_t>* cb);
+    QStatus SetCallback(TransportMask transportMask,
+                        Callback<void, const qcc::String&, const qcc::String&, std::vector<qcc::String>&, uint8_t>* cb);
+
+    /**
+     * @brief Clear the callbacks for all transports.
+     *
+     * Used during the shutdown of the IpNameService singleton to make sure that
+     * no more callbacks escape from the implementation.
+     */
+    void ClearCallbacks(void);
 
     /**
      * @brief Advertise an AllJoyn daemon service.
@@ -592,10 +644,14 @@ class IpNameServiceImpl : public qcc::Thread {
      * @param[in] transportMask A bitmask containing the transport requesting the
      *     advertisement.
      * @param[in] wkn The AllJoyn interface (e.g., "org.freedesktop.Sensor").
+     * @param[in] quietly The quietly parameter, if true, specifies to not do
+     *     gratuitous advertisements (send periodic is-at messages indicating we
+     *     have the provided name avialable) but do respond to who-has requests
+     *     for the name.
      *
      * @return Status of the operation.  Returns ER_OK on success.
      */
-    QStatus AdvertiseName(TransportMask transportMask, const qcc::String& wkn);
+    QStatus AdvertiseName(TransportMask transportMask, const qcc::String& wkn, bool quietly);
 
     /**
      * @brief Cancel an AllJoyn daemon service advertisement.
@@ -630,7 +686,7 @@ class IpNameServiceImpl : public qcc::Thread {
      *
      * @return Status of the operation.  Returns ER_OK on success.
      */
-    QStatus AdvertiseName(TransportMask transportMask, std::vector<qcc::String>& wkn);
+    QStatus AdvertiseName(TransportMask transportMask, std::vector<qcc::String>& wkn, bool quietly);
 
     /**
      * @brief Cancel an AllJoyn daemon service advertisement.
@@ -649,9 +705,22 @@ class IpNameServiceImpl : public qcc::Thread {
     /**
      * @brief Returns a count of the number of names currently being advertised
      *
+     * @param[in] transportMask A bitmask containing the transport requesting the
+     *     advertisement be canceled.
+     *
      * @return  Returns the number of names currently being advertised
      */
-    size_t NumAdvertisements() { return m_advertised.size(); }
+    size_t NumAdvertisements(TransportMask transportMask);
+
+    /**
+     * @brief Handle the suspending event of the process. Release exclusive held socket file descriptor and port.
+     */
+    QStatus OnProcSuspend();
+
+    /**
+     * @brief Handle the resuming event of the process. Re-acquire exclusive held socket file descriptor and port.
+     */
+    QStatus OnProcResume();
 
   private:
     /**
@@ -663,6 +732,12 @@ class IpNameServiceImpl : public qcc::Thread {
      * @brief Assigning an IpNameServiceImpl object is forbidden.
      */
     IpNameServiceImpl& operator =(const IpNameServiceImpl& other);
+
+    /**
+     * @brief The number of transports that can be represented in a 16-bit
+     * transport mask.
+     */
+    static const uint32_t N_TRANSPORTS = 16;
 
     /**
      * @brief The temporary IPv4 multicast address for the multicast name
@@ -730,6 +805,11 @@ class IpNameServiceImpl : public qcc::Thread {
 
     /**
      * @internal
+     * @brief State variable to indicate whether the OS is suspending the process.
+     */
+    bool m_isProcSuspending;
+    /**
+     * @internal
      * @brief State variable to indicate that the name service is in the process
      * of sending its terminal is-at messages indicating that any currently
      * advertised names are becoming invalid.
@@ -738,6 +818,7 @@ class IpNameServiceImpl : public qcc::Thread {
 
     class InterfaceSpecifier {
       public:
+        TransportMask m_transportMask;      /**< The transport mask that identifies the transport talking to the interface */
         qcc::String m_interfaceName;        /**< The interface (cf. eth0) we want to talk to */
         qcc::IPAddress m_interfaceAddr;     /**< The address (cf. 1.2.3.4) we want to talk to */
     };
@@ -755,12 +836,19 @@ class IpNameServiceImpl : public qcc::Thread {
 
     /**
      * @internal
-     * @brief A vector of information specifying any interfaces we may want to
-     * send or receive multicast packets over.  Interfaces in this vector may
-     * be up or down, or may be completely unrelated to any interface in the
-     * actual host system.  These are what the user is telling us to use.
+     * @brief A vector of information specifying any interfaces we have mannual created
      */
-    std::vector<InterfaceSpecifier> m_requestedInterfaces;
+    std::vector<qcc::IfConfigEntry> m_virtualInterfaces;
+
+    /**
+     * @internal
+     * @brief A vector of information specifying any interfaces we may want to
+     * send or receive multicast packets over for a particular transport.
+     * Interfaces in this vector may be up or down, or may be completely
+     * unrelated to any interface in the actual host system.  These are what the
+     * user is telling us to use.
+     */
+    std::vector<InterfaceSpecifier> m_requestedInterfaces[N_TRANSPORTS];
 
     /**
      * @internal
@@ -780,9 +868,28 @@ class IpNameServiceImpl : public qcc::Thread {
     qcc::Mutex m_mutex;
 
     /**
+     * @internal
+     * @brief Variable used to indicate that callbacks are currently in use and
+     * may not be deleted.
+     */
+    bool m_protect_callback;
+
+    /**
      * Send outbound name service messages out the current live interfaces.
      */
     void SendOutboundMessages(void);
+
+    /**
+     * Send outbound name service messages over unicast, out the network
+     * interfaces implied by the destination address in the header.
+     */
+    void SendOutboundMessageQuietly(Header& header);
+
+    /**
+     * Send outbound name service messages over multicast, out the list of live
+     * interfaces implied by the transport masks in the message.
+     */
+    void SendOutboundMessageActively(Header& header);
 
     /**
      * Main thread entry point.
@@ -801,6 +908,24 @@ class IpNameServiceImpl : public qcc::Thread {
     /**
      * @internal
      * @brief Send a protocol message out on the multicast group.
+     *
+     * @param sockFd The socket FD that is used to send and receive to and from
+     *     the life interface to which the name service message will be sent.
+     * @param interfaceAddress The IPV4 address of the interface which is used
+     *     as a template for constructing a subnet directed broadcast address.
+     *     This address provides the network number part of the broadcast
+     *     address.  Only useful if sockFd is of family QCC_AF_INET.
+     * @param interfaceAddressPrefixLen The network prefix length of the
+     *     networkd which is used to determine which part of <interfaceAddress>
+     *     contains the network part of the address.
+     * @param flags The flags (IFF_*) bits from the network interface.  Used
+     *     to decide if the network is broadcast- or multicast-capable.
+     * @param sockFdIsIPv4 Used to tell what address family sockFd has been
+     *     initialized to and therefore what kind of multicast needs to be done
+     *     or whether or not broadcast is meaninful.
+     * @param interfaceIndex The index into the live interfaces array
+     *     corresponding to the interface we're going to send to.  Really just
+     *     used for debugging.
      */
     void SendProtocolMessage(
         qcc::SocketFd sockFd,
@@ -808,33 +933,98 @@ class IpNameServiceImpl : public qcc::Thread {
         uint32_t interfaceAddressPrefixLen,
         uint32_t flags,
         bool sockFdIsIPv4,
-        Header& header);
+        Header& header,
+        uint32_t interfaceIndex);
+
+    /**
+     * @internal
+     * @brief Is the interface specified by the liveIndex an interface requested
+     * to be opened by the transport specified by the transportIndex.
+     *
+     * @param transportIndex An index into the per-transport data structures
+     *     derived from the transport mask of the transport under consideration.
+     * @param liveIndex An index into the list of live interfaces specifying the
+     *     index under consideration.
+     */
+    bool InterfaceRequested(uint32_t transportIndex, uint32_t liveIndex);
+
+    /**
+     * @internal
+     * @brief Rewrite (set) the IPv4 and IPv6 addresses of the provided is-at message
+     * respecting the version of the messagd as specified by msgVersion.
+     *
+     * @param msgVersion The version of the message that is being constructed.
+     * @param isAt A pointer to the is-at message that is to be rewritten.
+     * @param haveIPv4address If true, the provided ipv4Address is valid and
+     *     should be used.
+     * @param iPv4address The qcc::IPAddress of the IPv4 interface for which
+     *      the is-at message is eventually destined.
+     * @param haveIPv6address If true, the provided ipv6Address is valid and
+     *      should be used.
+     * @param iPv6address The qcc::IPAddress of the IPv6 interface for which
+     *     the is-at message is eventually destined.
+     */
+    void RewriteVersionSpecific(uint32_t msgVersion, IsAt* isAt,
+                                bool haveIPv4address, qcc::IPAddress ipv4address,
+                                bool haveIPv6Address, qcc::IPAddress ipv6address);
+
+    /**
+     * @internal
+     * @brief Are the provided IP Addresses on the same network?
+     *
+     * Take a look at the network number part of the two IP addresses (as
+     * determined by the prefix length) and compare them.  If the two networks
+     * both appear to be on the same network, then return true.
+     *
+     * @warning This method does not take the interface index of an IP address
+     * into account, so two netwok interfaces, both connected to a private
+     * network address (192.168.x.x) may be erroneously identified as belonging
+     * to the same network.  In this case, it might result in a name service
+     * packet being unintentionally sent to the "duplicate" network as well as
+     * the "correct" network.
+     *
+     * @param interfaceAddressPrefixLen The network prefix length of both
+     *     networks.
+     * @param addressA The qcc::IPAddress of the first of the two networks.
+     * @param addressB The qcc::IPAddress of the first of the two networks.
+     */
+    bool SameNetwork(uint32_t interfaceAddressPrefixLen, qcc::IPAddress addressA, qcc::IPAddress addressB);
 
     /**
      * @internal
      * @brief Do something with a received protocol message.
      */
-    void HandleProtocolMessage(uint8_t const* const buffer, uint32_t nbytes, qcc::IPAddress address);
+    void HandleProtocolMessage(uint8_t const* const buffer, uint32_t nbytes, const qcc::IPEndpoint& endpoint);
 
     /**
      * @internal
      * @brief Do something with a received protocol question.
      */
-    void HandleProtocolQuestion(WhoHas whoHas, qcc::IPAddress address);
+    void HandleProtocolQuestion(WhoHas whoHas, const qcc::IPEndpoint& endpoint);
 
     /**
      * @internal
      * @brief Do something with a received protocol answer.
      */
-    void HandleProtocolAnswer(IsAt isAt, uint32_t timer, qcc::IPAddress address);
-
-    Callback<void, const qcc::String&, const qcc::String&, std::vector<qcc::String>&, uint8_t>* m_callback;
+    void HandleProtocolAnswer(IsAt isAt, uint32_t timer, const qcc::IPEndpoint& address);
 
     /**
-     * @internal
-     * @brief A list of all of the names that the user has advertised.
+     * One possible callback for each of the corresponding transport masks in a
+     * sixteen-bit word.
      */
-    std::list<qcc::String> m_advertised;
+    Callback<void, const qcc::String&, const qcc::String&, std::vector<qcc::String>&, uint8_t>* m_callback[N_TRANSPORTS];
+
+    /**
+     * @internal @brief A vector of list of all of the names that the various
+     * transports have actively advertised.
+     */
+    std::list<qcc::String> m_advertised[N_TRANSPORTS];
+
+    /**
+     * @internal @brief A vector of list of all of the names that the various
+     * transports have quietly advertised.
+     */
+    std::list<qcc::String> m_advertised_quietly[N_TRANSPORTS];
 
     /**
      * @internal
@@ -844,85 +1034,91 @@ class IpNameServiceImpl : public qcc::Thread {
     qcc::String m_guid;
 
     /**
-     * @internal
-     * @brief The IPv4 address of the daemon assoicated with this instance of the
-     * name service (the daemon's IPv4 address).
+     * @internal @brief The IPv4 address of the transports on this daemon that
+     * are listening for reliable (TCP) inbound connections.  Not defined if the
+     * corresponding port is zero.
      */
-    qcc::String m_ipv4address;
+    qcc::String m_reliableIPv4Address[N_TRANSPORTS];
 
     /**
      * @internal
-     * @brief The IPv6 address of the daemon assoicated with this instance of the
-     * name service (the daemon's IPv6 address).
-     */
-    qcc::String m_ipv6address;
-
-    /**
-     * @internal
-     * @brief The port assoicated with this instance of the name service
-     * (the daemon port).
-     */
-    uint16_t m_port;
-
-    /**
-     * @internal
-     * @brief The IPv4 address of the transport on this daemon that is listening for
-     * reliable (TCP) inbound connections.  Not defined if the corresponding port is
-     * zero.
-     */
-    qcc::String m_reliableIPv4Address;
-
-    /**
-     * @internal
-     * @brief The port on this daemon that is listening for reliable (TCP)
+     * @brief Whether the ports on this daemon that are listening for reliable (TCP)
      * inbound connections over IPv4.
      */
-    uint16_t m_reliableIPv4Port;
+    bool m_enabledReliableIPv4[N_TRANSPORTS];
 
     /**
      * @internal
-     * @brief The IPv4 address of the transport on this daemon that is listening for
+     * @brief The ports on this daemon that are listening for reliable (TCP)
+     * inbound connections over IPv4.
+     */
+    uint16_t m_reliableIPv4Port[N_TRANSPORTS];
+
+    /**
+     * @internal
+     * @brief The IPv4 address of the transports on this daemon that are listening for
      * unreliable (UDP) inbound connections.  Not defined if the corresponding port is
      * zero.
      */
-    qcc::String m_unreliableIPv4Address;
+    qcc::String m_unreliableIPv4Address[N_TRANSPORTS];
+
+    /**
+     * @internal
+     * @brief Whether the ports on this daemon that are listening for unreliable (UDP)
+     * inbound connections over IPv4.
+     */
+    bool m_enabledUnreliableIPv4[N_TRANSPORTS];
+
+    /**
+     * @internal
+     * @brief The ports on this daemon that are listening for unreliable (UDP)
+     * inbound connections over IPv4.
+     */
+    uint16_t m_unreliableIPv4Port[N_TRANSPORTS];
+
+    /**
+     * @internal
+     * @brief The IPv6 address of the transports on this daemon that are listening for
+     * reliable (TCP) inbound connections.  Not defined if the corresponding port is
+     * zero.
+     */
+    qcc::String m_reliableIPv6Address[N_TRANSPORTS];
+
+    /**
+     * @internal
+     * @brief Whether the ports on this daemon that are listening for reliable (TCP)
+     * inbound connections over IPv6.
+     */
+    bool m_enabledReliableIPv6[N_TRANSPORTS];
+
+    /**
+     * @internal
+     * @brief The port on this daemon that are listening for reliable (TCP)
+     * inbound connections over IPv6.
+     */
+    uint16_t m_reliableIPv6Port[N_TRANSPORTS];
+
+    /**
+     * @internal
+     * @brief The IPv6 address of the transports on this daemon that are listening for
+     * unreliable (UDP) inbound connections.  Not defined if the corresponding port is
+     * zero.
+     */
+    qcc::String m_unreliableIPv6Address[N_TRANSPORTS];
+
+    /**
+     * @internal
+     * @brief Whether the ports on this daemon that are listening for reliable (UDP)
+     * inbound connections over IPv6.
+     */
+    bool m_enabledUnreliableIPv6[N_TRANSPORTS];
 
     /**
      * @internal
      * @brief The port on this daemon that is listening for unreliable (UDP)
-     * inbound connections over IPv4.
-     */
-    uint16_t m_unreliableIPv4Port;
-
-    /**
-     * @internal
-     * @brief The IPv6 address of the transport on this daemon that is listening for
-     * reliable (TCP) inbound connections.  Not defined if the corresponding port is
-     * zero.
-     */
-    qcc::String m_reliableIPv6Address;
-
-    /**
-     * @internal
-     * @brief The port on this daemon that is listening for reliable (TCP)
      * inbound connections over IPv6.
      */
-    uint16_t m_reliableIPv6Port;
-
-    /**
-     * @internal
-     * @brief The IPv6 address of the transport on this daemon that is listening for
-     * unreliable (UDP) inbound connections.  Not defined if the corresponding port is
-     * zero.
-     */
-    qcc::String m_unreliableIPv6Address;
-
-    /**
-     * @internal
-     * @brief The port on this daemon that is listening for unreliable (UDP)
-     * inbound connections over IPv6.
-     */
-    uint16_t m_unreliableIPv6Port;
+    uint16_t m_unreliableIPv6Port[N_TRANSPORTS];
 
     /**
      * @internal
@@ -942,7 +1138,7 @@ class IpNameServiceImpl : public qcc::Thread {
      * @internal
      * @brief Retransmit exported advertisements.
      */
-    void Retransmit(bool exiting);
+    void Retransmit(uint32_t index, bool exiting, bool quietly, const qcc::IPEndpoint& destination);
 
     /**
      * @internal
@@ -999,11 +1195,12 @@ class IpNameServiceImpl : public qcc::Thread {
     qcc::String m_overrideInterface;
 
     /**
-     * @internal
-     * @brief Use all available interfaces whenever they may be up if true.
-     * Think INADDR_ANY or in6addr_any.
+     * @internal @brief Set to true if a given transpot has indicated that it
+     * wants to use all available interfaces whenever they may be up if true.
+     * Think INADDR_ANY or in6addr_any.  this is typically what most transports
+     * want to do.
      */
-    bool m_any;
+    bool m_any[N_TRANSPORTS];
 
     /**
      * @internal
@@ -1050,6 +1247,37 @@ class IpNameServiceImpl : public qcc::Thread {
 
     /**
      * @internal
+     * @brief Count the number of bits that are sent in the provided integer.
+     *
+     * Methods to count the number of set bits in a data word are used to in the
+     * process of calculating the Hamming Distance between two binary strings.
+     * We use this "population count" function to count the numbr of set bits in
+     * a TransportMask in order to enforce the one-to-one correspondence between
+     * a transport and its one and only mask bit in our API.
+     */
+    uint32_t CountOnes(uint32_t data);
+
+    /**
+     * @internal
+     * @brief Return the bit position corresponding to the guaranteed single bit
+     * set in the provided data word.
+     *
+     * Used to convert a transport mask to an index into a table corresponding
+     * to the transport mask.
+     */
+    uint32_t IndexFromBit(uint32_t data);
+
+    /**
+     * @internal
+     * @brief Return the TransportMask implied by the index in the data word.
+     *
+     * Used to convert an index into a table corresponding to the transport mask
+     * back into the original transport mask.
+     */
+    TransportMask MaskFromIndex(uint32_t data);
+
+    /**
+     * @internal
      * @brief If true, allow the name service to communicate with the outside
      * world.  If false, ensure that no packets are sent and no sockets are
      * listening for connections.  For Android Compatibility Test Suite (CTS)
@@ -1070,6 +1298,9 @@ class IpNameServiceImpl : public qcc::Thread {
      * communication with the outside world.
      */
     bool m_doDisable;
+
+    qcc::SocketFd m_ipv4QuietSockFd;
+    qcc::SocketFd m_ipv6QuietSockFd;
 };
 
 } // namespace ajn

@@ -31,6 +31,7 @@
 #include <qcc/Event.h>
 #include <qcc/atomic.h>
 #include <qcc/ManagedObj.h>
+#include <qcc/IODispatch.h>
 
 #include <alljoyn/BusAttachment.h>
 #include <alljoyn/InterfaceDescription.h>
@@ -43,11 +44,11 @@
 #include "TransportList.h"
 #include "CompressionRules.h"
 
-#include <Status.h>
+#include <alljoyn/Status.h>
 
 namespace ajn {
 
-class BusAttachment::Internal : public MessageReceiver {
+class BusAttachment::Internal : public MessageReceiver, public JoinSessionAsyncCB {
     friend class BusAttachment;
 
   public:
@@ -124,6 +125,12 @@ class BusAttachment::Internal : public MessageReceiver {
     const Router& GetRouter(void) const { return *router; }
 
     /**
+     * Get the iodispatch.
+     *
+     * @return  The iodispatch
+     */
+    qcc::IODispatch& GetIODispatch(void) { return m_ioDispatch; }
+    /**
      * Get the header compression rules
      *
      * @return The header compression rules.
@@ -136,11 +143,6 @@ class BusAttachment::Internal : public MessageReceiver {
     void OverrideCompressionRules(CompressionRules& newRules) { compressionRules = newRules; }
 
     /**
-     * Get the shared timer.
-     */
-    qcc::Timer& GetTimer() { return timer; }
-
-    /**
      * Constructor called by BusAttachment.
      */
     Internal(const char* appName,
@@ -148,7 +150,8 @@ class BusAttachment::Internal : public MessageReceiver {
              TransportFactoryContainer& factories,
              Router* router,
              bool allowRemoteMessages,
-             const char* listenAddresses);
+             const char* listenAddresses,
+             uint32_t concurrency);
 
     /*
      * Destructor also called by BusAttachment
@@ -215,6 +218,12 @@ class BusAttachment::Internal : public MessageReceiver {
     void NonLocalEndpointDisconnected();
 
     /**
+     * JoinSession implementation.
+     */
+    QStatus JoinSession(const char* sessionHost, SessionPort sessionPort, SessionListener* listener,
+                        SessionId& sessionId, SessionOpts& opts);
+
+    /**
      * JoinSessionAsync method_reply handler.
      */
     void JoinSessionAsyncCB(Message& message, void* context);
@@ -223,6 +232,17 @@ class BusAttachment::Internal : public MessageReceiver {
      * SetLinkTimeoutAsync method_reply handler.
      */
     void SetLinkTimeoutAsyncCB(Message& message, void* context);
+
+    /**
+     * Push a message into the local endpoint
+     *
+     * @param msg  The message to push
+     * @return  ER_OK if successful.
+     */
+    QStatus PushToLocalEndpoint(Message& msg) {
+        BusEndpoint busEndpoint = BusEndpoint::cast(localEndpoint);
+        return router->PushMessage(msg, busEndpoint);
+    }
 
   private:
 
@@ -242,14 +262,21 @@ class BusAttachment::Internal : public MessageReceiver {
      */
     Internal& operator=(const BusAttachment::Internal& other);
 
+    /**
+     * @internal
+     * JoinSessionAsync callback used by JoinSession
+     */
+    void JoinSessionCB(QStatus status, SessionId sessionId, const SessionOpts& opts, void* context);
+
     qcc::String application;              /* Name of the that owns the BusAttachment application */
     BusAttachment& bus;                   /* Reference back to the bus attachment that owns this state */
+
 
     qcc::Mutex listenersLock;             /* Mutex that protects BusListeners container (set) */
     typedef qcc::ManagedObj<BusListener*> ProtectedBusListener;
     typedef std::set<ProtectedBusListener> ListenerSet;
     ListenerSet listeners;               /* List of registered BusListeners */
-
+    qcc::IODispatch m_ioDispatch;         /* iodispatch for this bus */
     TransportList transportList;          /* List of active transports */
     KeyStore keyStore;                    /* The key store for the bus attachment */
     AuthManager authManager;              /* The authentication manager for the bus attachment */
@@ -257,11 +284,11 @@ class BusAttachment::Internal : public MessageReceiver {
     int32_t msgSerial;                    /* Serial number is updated for every message sent by this bus */
     Router* router;                       /* Message bus router */
     PeerStateTable peerStateTable;        /* Table that maintains state information about remote peers */
-    LocalEndpoint& localEndpoint;         /* The local endpoint */
+    LocalEndpoint localEndpoint;          /* The local endpoint */
+    BusEndpoint daemonEndpoint;           /* Endpoint to the daemon */
     CompressionRules compressionRules;    /* Rules for compresssing and decompressing headers */
     std::map<qcc::StringMapKey, InterfaceDescription> ifaceDescriptions;
 
-    qcc::Timer timer;                     /* Timer used for various timeouts such as method replies */
     bool allowRemoteMessages;             /* true iff endpoints of this attachment can receive messages from remote devices */
     qcc::String listenAddresses;          /* The set of bus addresses that this bus can listen on. (empty for clients) */
     qcc::Mutex stopLock;                  /* Protects BusAttachement::Stop from being reentered */
@@ -276,6 +303,15 @@ class BusAttachment::Internal : public MessageReceiver {
     SessionListenerMap sessionListeners;   /* Lookup SessionListener by session id */
 
     qcc::Mutex sessionListenersLock;       /* Lock protecting sessionListners maps */
+
+    struct JoinContext {
+        QStatus status;
+        SessionId sessionId;
+        SessionOpts opts;
+    };
+
+    std::map<qcc::Thread*, JoinContext> joinThreads;  /* List of threads waiting to join */
+    qcc::Mutex joinLock;                              /* Mutex that protects joinThreads */
 };
 
 }

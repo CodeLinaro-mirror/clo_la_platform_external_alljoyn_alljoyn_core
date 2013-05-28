@@ -34,13 +34,14 @@
 #include <alljoyn/DBusStd.h>
 #include <alljoyn/version.h>
 
-#include <Status.h>
+#include <alljoyn/Status.h>
 
 #include "TCPTransport.h"
-#if 0
-#include "wfd/WFDTransport.h"
-#endif
 #include "DaemonTransport.h"
+
+#if defined(QCC_OS_ANDROID)
+#include "android/WFDTransport.h"
+#endif
 
 #if defined(QCC_OS_DARWIN)
 #warning "Bluetooth transport not implemented on Darwin"
@@ -72,12 +73,17 @@ static const char daemonConfig[] =
     "  <limit auth_timeout=\"5000\"/>"
     "  <limit max_incomplete_connections=\"4\"/>"
     "  <limit max_completed_connections=\"16\"/>"
+    "  <limit max_untrusted_clients=\"0\"/>"
+    "  <property restrict_untrusted_clients=\"true\"/>"
     "  <ip_name_service>"
     "    <property interfaces=\"*\"/>"
     "    <property disable_directed_broadcast=\"false\"/>"
     "    <property enable_ipv4=\"true\"/>"
     "    <property enable_ipv6=\"true\"/>"
     "  </ip_name_service>"
+    "  <tcp>"
+//    "    <property router_advertisement_prefix=\"org.alljoyn.BusNode.\"/>"
+    "  </tcp>"
     "  <ice>"
     "    <limit max_incomplete_connections=\"16\"/>"
     "    <limit max_completed_connections=\"64\"/>"
@@ -117,8 +123,8 @@ const char* InterfaceName = "org.alljoyn.alljoyn_test.values";
 class LocalTestObject : public BusObject {
   public:
 
-    LocalTestObject(BusAttachment& bus, const char* path, unsigned long reportInterval)
-        : BusObject(bus, path),
+    LocalTestObject(BusAttachment& bus, const char* path, unsigned long reportInterval) :
+        BusObject(path),
         reportInterval(reportInterval),
         prop_str_val("hello world"),
         prop_ro_str("I cannot be written"),
@@ -155,10 +161,11 @@ class LocalTestObject : public BusObject {
 
     void ObjectRegistered(void) {
         BusObject::ObjectRegistered();
+        assert(bus);
 
         /* Request a well-known name */
         /* Note that you cannot make a blocking method call here */
-        const ProxyBusObject& dbusObj = bus.GetDBusProxyObj();
+        const ProxyBusObject& dbusObj = bus->GetDBusProxyObj();
         MsgArg args[2];
         args[0].Set("s", ::org::alljoyn::alljoyn_test::WellKnownName);
         args[1].Set("u", 6);
@@ -423,30 +430,87 @@ int main(int argc, char** argv)
     /* Get env vars */
     Environ* env = Environ::GetAppEnviron();
 
-#ifdef QCC_OS_GROUP_WINDOWS
-    serverArgs = env->Find("BUS_SERVER_ADDRESSES", "localhost:port=9956;tcp:addr=0.0.0.0,port=9955;bluetooth:");
-#else
+    /*
+     * The transport support matrix is getting a bit too complicated to interleave
+     * all of the CPP macros, so we just break them out explicitly.
+     */
+#if defined(QCC_OS_GROUP_WINDOWS)
 
+    /*
+     * Windows uses the localhost transport as the local transport, uses the TCP
+     * transport with defaults, does not support the WFD transport and supports
+     * bluetooth.
+     */
+    serverArgs = env->Find("BUS_SERVER_ADDRESSES", "localhost:port=9956;tcp:;bluetooth:");
+
+#endif
+
+#if defined(QCC_OS_ANDROID)
 #if defined(DAEMON_LIB)
-    /* Android Applications don't have enough privilege to start a bluetooth
-     * transport.  This is because the daemon needs to access /dev/socket/dbus
-     * to do so.  The socket is owned by (user, group) bluetooth:bluetooth
-     * but privilege BLUETOOTH or BLUETOOTH_ADMIN don't help since the socket
-     * is apparently considered part of DBus.  Permissions on the dbus need
-     * to be relaxed to 666 to make this work for everyday apps.  We also let
-     * the tcp listen spec default to listening and multicasting on all
-     * adapters. */
-    serverArgs = env->Find("BUS_SERVER_ADDRESSES", "unix:abstract=alljoyn;tcp:");
-#else
+
+    /*
+     * If the daemon is being built as a daemon library, it implies that the
+     * library is going to be used by an Android APK that is responsible for
+     * implementing a daemon.  It turns out that Android Applications don't have
+     * enough privilege to start a bluetooth transport.  This is because the
+     * daemon needs to access /dev/socket/dbus to do so.  The socket is owned by
+     * (user, group) bluetooth:bluetooth but privilege BLUETOOTH or
+     * BLUETOOTH_ADMIN don't help since the socket is apparently considered part
+     * of DBus.  Permissions on the dbus need to be relaxed to 666 to make this
+     * work for everyday apps.  So if we are building for DAEMON_LIB we cannot
+     * add bluetooth: to the transports list.
+     *
+     * The daemon lib version of the Android-based daemon supports the unix
+     * transport as the local transport, uses the TCP transport with defaults as
+     * the remote transport, and since it is on Android, supports the WFD
+     * transport (which is an alternate remote transport).
+     */
+    serverArgs = env->Find("BUS_SERVER_ADDRESSES", "unix:abstract=alljoyn;tcp:;wfd:");
+
+#else /* !defined(DAEMON_LIB) */
+
+    /*
+     * The native or bundled version of the Android-based daemon supports the
+     * unix transport as the local transport, uses the TCP transport with
+     * defaults as the remote transport, and since it is on Android, supports
+     * the WFD transport and may support the bluetooth transport if desired.
+     */
     if (noBT) {
-        serverArgs = env->Find("BUS_SERVER_ADDRESSES", "unix:abstract=alljoyn;tcp:addr=0.0.0.0,port=9955");
+        serverArgs = env->Find("BUS_SERVER_ADDRESSES", "unix:abstract=alljoyn;tcp:;wfd:");
     } else {
-        serverArgs = env->Find("BUS_SERVER_ADDRESSES", "unix:abstract=alljoyn;tcp:addr=0.0.0.0,port=9955;bluetooth:");
+        serverArgs = env->Find("BUS_SERVER_ADDRESSES", "unix:abstract=alljoyn;tcp:;wfd:;bluetooth:");
     }
 
-#endif /* DAEMON_LIB */
+#endif /* !defined(DAEMON_LIB) */
+#endif /* defined(QCC_OS_ANDROID) */
 
-#endif /* !QCC_OS_GROUP_WINDOWS */
+#if defined(QCC_OS_DARWIN)
+
+    /*
+     * Darwin uses the unix transport as the local transport, uses the TCP
+     * transport for the remote transport and does not supports neither
+     * bluetooth nor WFD.
+     */
+    serverArgs = env->Find("BUS_SERVER_ADDRESSES", "unix:abstract=alljoyn;tcp:");
+
+#endif /* defined(QCC_OS_DARWIN) */
+
+#if !defined(QCC_OS_GROUP_WINDOWS) && !defined(QCC_OS_ANDROID) && !defined(QCC_OS_DARWIN)
+
+    /*
+     * Assume that any other platform uses the unix transport as the local
+     * transport, uses the TCP transport for the remote transport and may or may
+     * not support bluetooth if desired.
+     */
+    if (noBT) {
+        serverArgs = env->Find("BUS_SERVER_ADDRESSES", "unix:abstract=alljoyn;tcp:");
+    } else {
+        serverArgs = env->Find("BUS_SERVER_ADDRESSES", "unix:abstract=alljoyn;tcp:;bluetooth:");
+    }
+
+#endif /* !defined(QCC_OS_GROUP_WINDOWS) && !defined(QCC_OS_ANDROID) && !defined(QCC_OS_DARWIN) */
+
+    printf("serverArgs: %s\n", serverArgs.c_str());
 
     /*
      * Teach the transport list how to make transports it may see referred to in
@@ -458,16 +522,15 @@ int main(int argc, char** argv)
     TransportFactoryContainer cntr;
     cntr.Add(new TransportFactory<DaemonTransport>(DaemonTransport::TransportName, true));
     cntr.Add(new TransportFactory<TCPTransport>(TCPTransport::TransportName, false));
-#if 0 && defined(QCC_OS_ANDROID)
+
+#if defined(QCC_OS_ANDROID)
     cntr.Add(new TransportFactory<WFDTransport>(WFDTransport::TransportName, false));
 #endif
 
-#if !defined(QCC_OS_DARWIN)
-#if !defined(QCC_OS_GROUP_WINDOWS)
+#if !defined(QCC_OS_DARWIN) && !defined(QCC_OS_GROUP_WINDOWS)
     if (!noBT) {
         cntr.Add(new TransportFactory<BTTransport>(BTTransport::TransportName, false));
     }
-#endif
 #endif
 
     /* Create message bus with support for alternate transports */

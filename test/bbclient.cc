@@ -39,7 +39,7 @@
 #include <alljoyn/AllJoynStd.h>
 #include <alljoyn/version.h>
 
-#include <Status.h>
+#include <alljoyn/Status.h>
 
 #define QCC_MODULE "ALLJOYN"
 
@@ -163,26 +163,26 @@ static void usage(void)
 {
     printf("Usage: bbclient [-h] [-c <count>] [-i] [-e] [-r #] [-l | -la | -d[s]] [-n <well-known name>] [-t[a] <delay> [<interval>] | -rt]\n\n");
     printf("Options:\n");
-    printf("   -h                    = Print this help message\n");
-    printf("   -k <key store name>   = The key store file name\n");
-    printf("   -c <count>            = Number of pings to send to the server\n");
-    printf("   -i                    = Use introspection to discover remote interfaces\n");
-    printf("   -e[k] [RSA|SRP]       = Encrypt the test interface using specified auth mechanism, -ek means clear keys\n");
-    printf("   -a #                  = Max authentication attempts\n");
-    printf("   -kx #                 = Authentication key expiration (seconds)\n");
-    printf("   -r #                  = AllJoyn attachment restart count\n");
-    printf("   -l                    = launch bbservice if not already running\n");
-    printf("   -n <well-known name>  = Well-known bus name advertised by bbservice\n");
-    printf("   -d                    = discover remote bus with test service\n");
-    printf("   -ds                   = discover remote bus with test service and cancel discover when found\n");
-    printf("   -t                    = Call delayed_ping with <delay> and repeat at <interval> if -c given\n");
-    printf("   -ta                   = Like -t except calls asynchronously\n");
-    printf("   -rt [run time]        = Round trip timer (optional run time in ms)\n");
-    printf("   -w                    = Don't wait for service\n");
-    printf("   -s                    = Wait for SIGINT (Control-C) at the end of the tests\n");
-    printf("   -be                   = Send messages as big endian\n");
-    printf("   -le                   = Send messages as little endian\n");
-    printf("   -m <trans_mask>       = Transports allowed to connect to service\n");
+    printf("   -h                        = Print this help message\n");
+    printf("   -k <key store name>       = The key store file name\n");
+    printf("   -c <count>                = Number of pings to send to the server\n");
+    printf("   -i                        = Use introspection to discover remote interfaces\n");
+    printf("   -e[k] [RSA|SRP|PIN|LOGON] = Encrypt the test interface using specified auth mechanism, -ek means clear keys\n");
+    printf("   -a #                      = Max authentication attempts\n");
+    printf("   -kx #                     = Authentication key expiration (seconds)\n");
+    printf("   -r #                      = AllJoyn attachment restart count\n");
+    printf("   -l                        = launch bbservice if not already running\n");
+    printf("   -n <well-known name>      = Well-known bus name advertised by bbservice\n");
+    printf("   -d                        = discover remote bus with test service\n");
+    printf("   -ds                       = discover remote bus with test service and cancel discover when found\n");
+    printf("   -t                        = Call delayed_ping with <delay> and repeat at <interval> if -c given\n");
+    printf("   -ta                       = Like -t except calls asynchronously\n");
+    printf("   -rt [run time]            = Round trip timer (optional run time in ms)\n");
+    printf("   -w                        = Don't wait for service\n");
+    printf("   -s                        = Wait for SIGINT (Control-C) at the end of the tests\n");
+    printf("   -be                       = Send messages as big endian\n");
+    printf("   -le                       = Send messages as little endian\n");
+    printf("   -m <trans_mask>           = Transports allowed to connect to service\n");
     printf("\n");
 }
 
@@ -244,6 +244,13 @@ class MyAuthListener : public AuthListener {
 
         if (keyExpiration != 0xFFFFFFFF) {
             creds.SetExpiration(keyExpiration);
+        }
+
+        if (strcmp(authMechanism, "ALLJOYN_PIN_KEYX") == 0) {
+            if (credMask & AuthListener::CRED_PASSWORD) {
+                creds.SetPassword("ABCDEFGH");
+            }
+            return authCount == 1;
         }
 
         if (strcmp(authMechanism, "ALLJOYN_SRP_KEYX") == 0) {
@@ -398,6 +405,9 @@ int main(int argc, char** argv)
                 if (strcmp(argv[i], "RSA") == 0) {
                     authMechs += "ALLJOYN_RSA_KEYX";
                     ok = true;
+                } else if (strcmp(argv[i], "PIN") == 0) {
+                    authMechs += "ALLJOYN_PIN_KEYX";
+                    ok = true;
                 } else if (strcmp(argv[i], "SRP") == 0) {
                     authMechs += "ALLJOYN_SRP_KEYX";
                     ok = true;
@@ -523,12 +533,7 @@ int main(int argc, char** argv)
 
     /* Get env vars */
     env = Environ::GetAppEnviron();
-#ifdef _WIN32
-    qcc::String connectArgs = env->Find("BUS_ADDRESS", "tcp:addr=127.0.0.1,port=9956");
-#else
-    // qcc::String connectArgs = env->Find("BUS_ADDRESS", "unix:path=/var/run/dbus/system_bus_socket");
-    qcc::String connectArgs = env->Find("BUS_ADDRESS", "unix:abstract=alljoyn");
-#endif
+    qcc::String connectArgs = env->Find("BUS_ADDRESS");
 
     for (unsigned long i = 0; i < repCount && !g_interrupt; i++) {
         unsigned long pings;
@@ -596,7 +601,11 @@ int main(int argc, char** argv)
 
         /* Connect to the bus */
         if (ER_OK == status) {
-            status = g_msgBus->Connect(connectArgs.c_str());
+            if (connectArgs.empty()) {
+                status = g_msgBus->Connect();
+            } else {
+                status = g_msgBus->Connect(connectArgs.c_str());
+            }
             if (ER_OK != status) {
                 QCC_LogError(status, ("BusAttachment::Connect(\"%s\") failed", connectArgs.c_str()));
             }
@@ -847,9 +856,8 @@ int main(int argc, char** argv)
         }
 
         /* Deallocate bus */
-        BusAttachment* deleteMe = g_msgBus;
+        delete g_msgBus;
         g_msgBus = NULL;
-        delete deleteMe;
 
         delete g_busListener;
         g_busListener = NULL;

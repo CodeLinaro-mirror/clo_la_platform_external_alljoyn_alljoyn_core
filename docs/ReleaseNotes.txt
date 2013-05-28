@@ -1,9 +1,9 @@
-AllJoyn Version 3.0.1 Release Notes
+AllJoyn Version 3.3.0 Release Notes
 -----------------------------------
 
 Platform Support
 ----------------
-1) Linux Ubuntu 10.10 64-bit (x86-64)
+1) Linux Ubuntu (32 and 64 bit x86)
 2) Android Froyo 2.2 (ARM7)
 3) Android Gingerbread 2.3.4 (ARM7)
 4) Android Ice Cream Sandwich 4.0 (ARM7)
@@ -14,61 +14,57 @@ Platform Support
 9) Windows RT (ARM)
 10) iOS 6
 11) OSX 10.7 Lion
+12) OpenWRT (trunk)
+13) Arduino 
 
 
-Features added in Release 3.0
------------------------------
-
-* Added support for iOS and OSX.
-* Added support for Windows 8 and Windows RT.
-
-
-Issues Addressed in Release 3.0
+Features added in Version 3.3.0
 -------------------------------
 
-ALLJOYN-(various): Stability issues related to bundled daemon usage
+* Support for AllJoyn Thin Client devices (Arduino)
+* Reduced memory/thread/file descriptor usage for alljoyn-daemon
+* C binding now has equivalent functionality to C++ and Java bindings.
+* Support for thin-client authentication in the AllJoyn daemon.
+* Support for Sessionless Signals as advertisements
+* Support for Re-reception of sessionless signals
+* Support for canceling a previously sent sessionless signal
+* Extended Time-to-live range for sessionless signals to 65000 seconds
+* Added the ability to find advertisments on specific transports via the
+  new API call: BusAttachment::FindAdvertisedNameByTransport()
 
-ALLJOYN-(various): Stability issues related to ICE transport
+Issues Addressed in Version 3.3.0
+---------------------------------
 
-ALLJOYN-1154: The number of names that can be advertised from a single AllJoyn
-daemon instance (either bundled or unbundled) over TCP is limited to about 1400
-bytes.
+ALLJOYN-1702: Session joiners should not receive sessionJoined callback since
+this callback is only for the session creator.
 
-ALLJOYN-1350: Signals are not guaranteed to be received in the order sent
+ALLJOYN-(various): Fixed daemon deadlock/exit issues related to managed endpoint
+refactoring
 
-ALLJOYN-1358: Occasional join session failures when using raw sessions
+ALLJOYN-1850: BusAttachment constructor's concurrency parameter is ignored. 
+Concurrency is always equal to 4.
 
-ALLJOYN-1369: ICE transport does not operate over a symmetric NAT
+ALLJOYN-1912: Clients can miss SessionMemberChanged indication(s) that occur too
+close in time to SessionJoined event.
 
-ALLJOYN-1373: Memory leak in ICE transport
+ALLJOYN-1916: Pre-installed daemon caches sessionless signals even after the sending
+app has exited.
 
+ALLJOYN-1918: LostAdvertisedName notification is not immediately received
+after advertisement is canceled on a remote device.
 
-Issues in Release 3.0 Addressed in Release 3.0.1
-------------------------------------------------
-ALLJOYN-1423: Name service compatibility between 3.0 and < 3.0 daemons
-is broken.
+ALLJOYN-1923: LostAdvertisedName is not received if requestName is not called.
 
-ALLJOYN-1417: Memory leaks in ICE transport
+ALLJOYN-1932: AllJoyn client drops messages that are received too soon after 
+JoinSession() is called.
 
+ALLJOYN-1937: Java binding cannot filter signals based on sender of signal.
 
-Known issues and limitations with Release 3.0.1
------------------------------------------------
+ALLJOYN-1950: ProxyBusObject::MethodCall can fail with ER_BUS_NO_ROUTE when
+using bundled daemon
 
-ALLJOYN-1217: AllJoyn operation over Bluetooth is stable with up to 3
-devices. Some instabilites are seen with 4 or more devices.
+ALLJOYN-1954: BusAttachment::Start can occasionally fail on Windows platform.
 
-ALLJOYN-1333: Bus teardown can produce crashes on Windows 8/RT when
-using the ICE transport.
-
-ALLJOYN-1395: Windows 8 samples are delivered with 64-bit build files
-only. Users must modify the samples' project files, etc. in order to build
-for 32-bit systems.
-
-ALLJOYN-1421: Win8 devices with more than one network adapter cannot
-successfully advertise services to other devices.
-
-ALLJOYN-1424: AllJoyn 3.0.1 cannot advertise over multicast to an AllJoyn
-2.3.6 based application.
 
 
 Compatibility
@@ -105,9 +101,27 @@ Version 3.0.0 shipped with an issue (ALLJOYN-1423) that prevented earlier versio
 of AllJoyn from seeing multicast advertisements produced by 3.0.0 based
 applications. This issue was addressed in version 3.0.1.
 
+Version 3.3.0 is the first version of the AllJoyn daemon that is compatible with
+AllJoyn thin client usage. Older daemons cannot be used with AllJoyn thin-clients.
+
+Starting with version 3.3.0, the AllJoyn Java binding call BusAttachement.registerSignalHandler()
+no longer implicitly adds a match rule that allows all globally broadcast signals of
+the given interface to be received. Beginning with version 3.3.0 of the Java binding,
+the application developer is responsible for explicitly calling BusAttachment.AddMatch
+with a rule that matches the globally broadcast signals that the app wishes to receive.
+
 
 Change history
 --------------
+
+3.3.0 - Support for AllJoyn thin-clients. Enhanced sessionless signal support.
+
+3.2.0 - Support for OpenWRT, asynchronous callbacks in JavaScript binding, 
+        and sessionless signals.
+        
+3.0.2 - Bug fixes.
+
+3.0.1 - Bug fixes.
 
 3.0.0 - Added support for Win8 / WinRT and iOS / OSX
 

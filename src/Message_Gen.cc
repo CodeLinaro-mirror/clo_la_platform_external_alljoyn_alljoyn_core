@@ -451,7 +451,7 @@ QStatus _Message::MarshalArgs(const MsgArg* arg, size_t numArgs)
 QStatus _Message::Deliver(RemoteEndpoint& endpoint)
 {
     QStatus status = ER_OK;
-    Sink& sink = endpoint.GetSink();
+    Sink& sink = endpoint->GetSink();
     uint8_t* buf = reinterpret_cast<uint8_t*>(msgBuf);
     size_t len = bufEOD - buf;
     size_t pushed;
@@ -466,7 +466,7 @@ QStatus _Message::Deliver(RemoteEndpoint& endpoint)
     /*
      * Handles can only be passed if that feature was negotiated.
      */
-    if (handles && !endpoint.GetFeatures().handlePassing) {
+    if (handles && !endpoint->GetFeatures().handlePassing) {
         status = ER_BUS_HANDLES_NOT_ENABLED;
         QCC_LogError(status, ("Handle passing was not negotiated on this connection"));
         return status;
@@ -495,9 +495,9 @@ QStatus _Message::Deliver(RemoteEndpoint& endpoint)
      */
     if (status == ER_OK) {
         if (handles) {
-            status = sink.PushBytesAndFds(buf, len, pushed, handles, numHandles, endpoint.GetProcessId());
+            status = sink.PushBytesAndFds(buf, len, pushed, handles, numHandles, endpoint->GetProcessId());
         } else {
-            status = sink.PushBytes(buf, len, pushed, ttl);
+            status = sink.PushBytes(buf, len, pushed, (msgHeader.flags & ALLJOYN_FLAG_SESSIONLESS) ? (ttl * 1000) : ttl);
         }
     }
     /*
@@ -509,7 +509,7 @@ QStatus _Message::Deliver(RemoteEndpoint& endpoint)
         status = sink.PushBytes(buf, len, pushed);
     }
     if (status == ER_OK) {
-        QCC_DbgHLPrintf(("Deliver message %s to %s", Description().c_str(), endpoint.GetUniqueName().c_str()));
+        QCC_DbgHLPrintf(("Deliver message %s to %s", Description().c_str(), endpoint->GetUniqueName().c_str()));
         QCC_DbgPrintf(("%s", ToString().c_str()));
     } else {
         QCC_LogError(status, ("Failed to deliver message %s", Description().c_str()));
@@ -517,7 +517,86 @@ QStatus _Message::Deliver(RemoteEndpoint& endpoint)
     return status;
 }
 
+QStatus _Message::DeliverNonBlocking(RemoteEndpoint& endpoint)
+{
+    size_t pushed;
+    QStatus status = ER_OK;
+    Sink& sink = endpoint->GetSink();
 
+    switch (writeState) {
+    case MESSAGE_NEW:
+        writePtr = reinterpret_cast<uint8_t*>(msgBuf);
+        countWrite = bufEOD - writePtr;
+        pushed = 0;
+
+        if (countWrite == 0) {
+            status = ER_BUS_EMPTY_MESSAGE;
+            QCC_LogError(status, ("Message is empty"));
+            return status;
+        }
+        /*
+         * Handles can only be passed if that feature was negotiated.
+         */
+        if (handles && !endpoint->GetFeatures().handlePassing) {
+            status = ER_BUS_HANDLES_NOT_ENABLED;
+            QCC_LogError(status, ("Handle passing was not negotiated on this connection"));
+            return status;
+        }
+        /*
+         * If the message has a TTL, check if it has expired
+         */
+        if (ttl && IsExpired()) {
+            QCC_DbgHLPrintf(("TTL has expired - discarding message %s", Description().c_str()));
+            return ER_OK;
+        }
+        /*
+         * Check if message needs to be encrypted
+         */
+        if (encrypt) {
+            status = EncryptMessage();
+            /*
+             * Delivery is retried when the authentication completes
+             */
+            if (status == ER_BUS_AUTHENTICATION_PENDING) {
+                return ER_OK;
+            }
+        }
+        writeState = MESSAGE_HEADERFIELDS;
+
+    case MESSAGE_HEADERFIELDS:
+        if (handles) {
+            status = sink.PushBytesAndFds(writePtr, countWrite, pushed, handles, numHandles, endpoint->GetProcessId());
+        } else {
+            status = sink.PushBytes(writePtr, countWrite, pushed, (msgHeader.flags & ALLJOYN_FLAG_SESSIONLESS) ? (ttl * 1000) : ttl);
+        }
+
+        if (status == ER_OK) {
+            countWrite -= pushed;
+            writePtr += pushed;
+            writeState = MESSAGE_HEADER_BODY;
+        } else break;
+
+    case MESSAGE_HEADER_BODY:
+        status = ER_OK;
+        while (status == ER_OK && countWrite > 0) {
+            status = sink.PushBytes(writePtr, countWrite, pushed);
+            if (status == ER_OK) {
+                countWrite -= pushed;
+                writePtr += pushed;
+            }
+        }
+        if (countWrite == 0) {
+            writeState = MESSAGE_COMPLETE;
+        }
+        break;
+
+    case MESSAGE_COMPLETE:
+        status = ER_OK;
+        break;
+
+    }
+    return status;
+}
 /*
  * Map from our enumeration type to the wire protocol values
  */
@@ -687,8 +766,8 @@ QStatus _Message::EncryptMessage()
      */
     if (status == ER_BUS_KEY_UNAVAILABLE) {
         QCC_DbgHLPrintf(("Deliver: No key - requesting authentication %s", Description().c_str()));
-        Message msg(this);
-        status = bus->GetInternal().GetLocalEndpoint().GetPeerObj()->RequestAuthentication(msg);
+        Message msg = Message::wrap(this);
+        status = bus->GetInternal().GetLocalEndpoint()->GetPeerObj()->RequestAuthentication(msg);
         if (status == ER_OK) {
             status = ER_BUS_AUTHENTICATION_PENDING;
         } else {
@@ -768,7 +847,7 @@ QStatus _Message::MarshalMessage(const qcc::String& expectedSignature,
     /*
      * Sender is obtained from the bus
      */
-    const qcc::String& sender = bus->GetInternal().GetLocalEndpoint().GetUniqueName();
+    const qcc::String& sender = bus->GetInternal().GetLocalEndpoint()->GetUniqueName();
     hdrFields.field[ALLJOYN_HDR_FIELD_SENDER].Clear();
     if (!sender.empty()) {
         hdrFields.field[ALLJOYN_HDR_FIELD_SENDER].typeId = ALLJOYN_STRING;
@@ -1012,7 +1091,7 @@ QStatus _Message::CallMsg(const qcc::String& signature,
     /*
      * Validate flags
      */
-    if (flags & ~(ALLJOYN_FLAG_NO_REPLY_EXPECTED | ALLJOYN_FLAG_AUTO_START | ALLJOYN_FLAG_ENCRYPTED | ALLJOYN_FLAG_COMPRESSED)) {
+    if (flags & ~(ALLJOYN_FLAG_NO_REPLY_EXPECTED | ALLJOYN_FLAG_AUTO_START | ALLJOYN_FLAG_ENCRYPTED | ALLJOYN_FLAG_COMPRESSED | ALLJOYN_FLAG_SESSIONLESS)) {
         return ER_BUS_BAD_HDR_FLAGS;
     }
     /*
@@ -1078,9 +1157,9 @@ QStatus _Message::SignalMsg(const qcc::String& signature,
     QStatus status;
 
     /*
-     * Validate flags - ENCRYPTED, COMPRESSED, and ALLJOYN_FLAG_GLOBAL_BROADCAST are the flags applicable to signals
+     * Validate flags - ENCRYPTED, COMPRESSED, ALLJOYN_FLAG_GLOBAL_BROADCAST and ALLJOYN_FLAG_SESSIONLESS are the flags applicable to signals
      */
-    if (flags & ~(ALLJOYN_FLAG_ENCRYPTED | ALLJOYN_FLAG_COMPRESSED | ALLJOYN_FLAG_GLOBAL_BROADCAST)) {
+    if (flags & ~(ALLJOYN_FLAG_ENCRYPTED | ALLJOYN_FLAG_COMPRESSED | ALLJOYN_FLAG_GLOBAL_BROADCAST | ALLJOYN_FLAG_SESSIONLESS)) {
         return ER_BUS_BAD_HDR_FLAGS;
     }
     /*

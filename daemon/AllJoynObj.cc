@@ -52,6 +52,10 @@
 #include "BusUtil.h"
 #include "SessionInternal.h"
 #include "BusController.h"
+#include "VirtualEndpoint.h"
+#include "EndpointHelper.h"
+#include "ns/IpNameService.h"
+#include "AllJoynPeerObj.h"
 
 #define QCC_MODULE "ALLJOYN_OBJ"
 
@@ -80,7 +84,7 @@ void AllJoynObj::ReleaseLocks()
 }
 
 AllJoynObj::AllJoynObj(Bus& bus, BusController* busController) :
-    BusObject(bus, org::alljoyn::Bus::ObjectPath, false),
+    BusObject(org::alljoyn::Bus::ObjectPath, false),
     bus(bus),
     router(reinterpret_cast<DaemonRouter&>(bus.GetInternal().GetRouter())),
     foundNameSignal(NULL),
@@ -102,20 +106,8 @@ AllJoynObj::~AllJoynObj()
     bus.UnregisterBusObject(*this);
     router.RemoveBusNameListener(this);
 
-    /* Wait for any outstanding JoinSessionThreads */
-    joinSessionThreadsLock.Lock(MUTEX_CONTEXT);
-    isStopping = true;
-    vector<JoinSessionThread*>::iterator it = joinSessionThreads.begin();
-    while (it != joinSessionThreads.end()) {
-        (*it)->Stop();
-        ++it;
-    }
-    while (!joinSessionThreads.empty()) {
-        joinSessionThreadsLock.Unlock(MUTEX_CONTEXT);
-        qcc::Sleep(50);
-        joinSessionThreadsLock.Lock(MUTEX_CONTEXT);
-    }
-    joinSessionThreadsLock.Unlock(MUTEX_CONTEXT);
+    Stop();
+    Join();
 }
 
 QStatus AllJoynObj::Init()
@@ -135,14 +127,19 @@ QStatus AllJoynObj::Init()
         { alljoynIntf->GetMember("AdvertiseName"),            static_cast<MessageReceiver::MethodHandler>(&AllJoynObj::AdvertiseName) },
         { alljoynIntf->GetMember("CancelAdvertiseName"),      static_cast<MessageReceiver::MethodHandler>(&AllJoynObj::CancelAdvertiseName) },
         { alljoynIntf->GetMember("FindAdvertisedName"),       static_cast<MessageReceiver::MethodHandler>(&AllJoynObj::FindAdvertisedName) },
+        { alljoynIntf->GetMember("FindAdvertisedNameByTransport"),       static_cast<MessageReceiver::MethodHandler>(&AllJoynObj::FindAdvertisedNameByTransport) },
         { alljoynIntf->GetMember("CancelFindAdvertisedName"), static_cast<MessageReceiver::MethodHandler>(&AllJoynObj::CancelFindAdvertisedName) },
+        { alljoynIntf->GetMember("CancelFindAdvertisedNameByTransport"), static_cast<MessageReceiver::MethodHandler>(&AllJoynObj::CancelFindAdvertisedNameByTransport) },
         { alljoynIntf->GetMember("BindSessionPort"),          static_cast<MessageReceiver::MethodHandler>(&AllJoynObj::BindSessionPort) },
         { alljoynIntf->GetMember("UnbindSessionPort"),        static_cast<MessageReceiver::MethodHandler>(&AllJoynObj::UnbindSessionPort) },
         { alljoynIntf->GetMember("JoinSession"),              static_cast<MessageReceiver::MethodHandler>(&AllJoynObj::JoinSession) },
         { alljoynIntf->GetMember("LeaveSession"),             static_cast<MessageReceiver::MethodHandler>(&AllJoynObj::LeaveSession) },
         { alljoynIntf->GetMember("GetSessionFd"),             static_cast<MessageReceiver::MethodHandler>(&AllJoynObj::GetSessionFd) },
         { alljoynIntf->GetMember("SetLinkTimeout"),           static_cast<MessageReceiver::MethodHandler>(&AllJoynObj::SetLinkTimeout) },
-        { alljoynIntf->GetMember("AliasUnixUser"),            static_cast<MessageReceiver::MethodHandler>(&AllJoynObj::AliasUnixUser) }
+        { alljoynIntf->GetMember("AliasUnixUser"),            static_cast<MessageReceiver::MethodHandler>(&AllJoynObj::AliasUnixUser) },
+        { alljoynIntf->GetMember("OnAppSuspend"),             static_cast<MessageReceiver::MethodHandler>(&AllJoynObj::OnAppSuspend) },
+        { alljoynIntf->GetMember("OnAppResume"),              static_cast<MessageReceiver::MethodHandler>(&AllJoynObj::OnAppResume) },
+        { alljoynIntf->GetMember("CancelSessionlessMessage"), static_cast<MessageReceiver::MethodHandler>(&AllJoynObj::CancelSessionlessMessage) }
     };
 
     AddInterface(*alljoynIntf);
@@ -244,14 +241,43 @@ QStatus AllJoynObj::Init()
     return status;
 }
 
+QStatus AllJoynObj::Stop()
+{
+    /* Stop any outstanding JoinSessionThreads */
+    joinSessionThreadsLock.Lock(MUTEX_CONTEXT);
+    isStopping = true;
+    vector<JoinSessionThread*>::iterator it = joinSessionThreads.begin();
+    while (it != joinSessionThreads.end()) {
+        (*it)->Stop();
+        ++it;
+    }
+    joinSessionThreadsLock.Unlock(MUTEX_CONTEXT);
+    return ER_OK;
+}
+
+QStatus AllJoynObj::Join()
+{
+    /* Wait for any outstanding JoinSessionThreads */
+    joinSessionThreadsLock.Lock(MUTEX_CONTEXT);
+    while (!joinSessionThreads.empty()) {
+        joinSessionThreadsLock.Unlock(MUTEX_CONTEXT);
+        qcc::Sleep(50);
+        joinSessionThreadsLock.Lock(MUTEX_CONTEXT);
+    }
+    joinSessionThreadsLock.Unlock(MUTEX_CONTEXT);
+    return ER_OK;
+}
+
 void AllJoynObj::ObjectRegistered(void)
 {
     QStatus status;
+    LocalEndpoint localEndpoint = bus.GetInternal().GetLocalEndpoint();
+
 
     /* Acquire org.alljoyn.Bus name */
     uint32_t disposition = DBUS_REQUEST_NAME_REPLY_EXISTS;
     status = router.AddAlias(org::alljoyn::Bus::WellKnownName,
-                             bus.GetInternal().GetLocalEndpoint().GetUniqueName(),
+                             localEndpoint->GetUniqueName(),
                              DBUS_NAME_FLAG_DO_NOT_QUEUE,
                              disposition,
                              NULL,
@@ -264,7 +290,7 @@ void AllJoynObj::ObjectRegistered(void)
     /* Acquire org.alljoyn.Daemon name */
     disposition = DBUS_REQUEST_NAME_REPLY_EXISTS;
     status = router.AddAlias(org::alljoyn::Daemon::WellKnownName,
-                             bus.GetInternal().GetLocalEndpoint().GetUniqueName(),
+                             localEndpoint->GetUniqueName(),
                              DBUS_NAME_FLAG_DO_NOT_QUEUE,
                              disposition,
                              NULL,
@@ -306,8 +332,21 @@ void AllJoynObj::BindSessionPort(const InterfaceDescription::Member* member, Mes
     String sender = msg->GetSender();
 
     if (status == ER_OK) {
-        BusEndpoint* srcEp = router.FindEndpoint(sender);
-        status = TransportPermission::FilterTransports(srcEp, sender, opts.transports, "BindSessionPort");
+        BusEndpoint srcEp = router.FindEndpoint(sender);
+        if (srcEp->IsValid()) {
+            status = TransportPermission::FilterTransports(srcEp, sender, opts.transports, "BindSessionPort");
+            if (status == ER_OK) {
+                if (PermissionMgr::GetDaemonBusCallPolicy(srcEp) == PermissionMgr::STDBUSCALL_SHOULD_REJECT) {
+                    QCC_DbgPrintf(("The sender endpoint is not allowed to call BindSessionPort()"));
+                    status = ER_BUS_NOT_ALLOWED;
+                } else if (PermissionMgr::GetDaemonBusCallPolicy(srcEp) == PermissionMgr::STDBUSCALL_ALLOW_ACCESS_SERVICE_LOCAL) {
+                    opts.transports &= TRANSPORT_LOCAL;
+                    QCC_DbgPrintf(("The sender endpoint is only allowed to use local transport"));
+                }
+            }
+        } else {
+            status = ER_BUS_NO_ENDPOINT;
+        }
     }
 
     if (status != ER_OK) {
@@ -363,7 +402,6 @@ void AllJoynObj::BindSessionPort(const InterfaceDescription::Member* member, Mes
             entry.sessionPort = sessionPort;
             entry.endpointName = sender;
             entry.fd = -1;
-            entry.streamingEp = NULL;
             entry.opts = opts;
             entry.id = 0;
             SessionMapInsert(entry);
@@ -425,8 +463,10 @@ void AllJoynObj::UnbindSessionPort(const InterfaceDescription::Member* member, M
 ThreadReturn STDCALL AllJoynObj::JoinSessionThread::Run(void* arg)
 {
     if (isJoin) {
+        QCC_DbgTrace(("JoinSessionThread::RunJoin()"));
         return RunJoin();
     } else {
+        QCC_DbgTrace(("JoinSessionThread::RunAttach()"));
         return RunAttach();
     }
 }
@@ -439,9 +479,9 @@ ThreadReturn STDCALL AllJoynObj::JoinSessionThread::RunJoin()
     size_t numArgs;
     const MsgArg* args;
     SessionMapEntry sme;
-    String b2bEpName;
     String sender = msg->GetSender();
-    String vSessionEpName;
+    RemoteEndpoint b2bEp;
+    BusEndpoint joinerEp = ajObj.router.FindEndpoint(sender);
 
     /* Parse the message args */
     msg->GetArgs(numArgs, args);
@@ -449,25 +489,51 @@ ThreadReturn STDCALL AllJoynObj::JoinSessionThread::RunJoin()
     SessionPort sessionPort;
     SessionOpts optsIn;
     QStatus status = MsgArg::Get(args, 2, "sq", &sessionHost, &sessionPort);
+    BusEndpoint rSessionEp;
 
     if (status == ER_OK) {
         status = GetSessionOpts(args[2], optsIn);
     }
 
     if (status == ER_OK) {
-        BusEndpoint* srcEp = ajObj.router.FindEndpoint(sender);
-        status = TransportPermission::FilterTransports(srcEp, sender, optsIn.transports, "JoinSessionThread.Run");
+        BusEndpoint srcEp = ajObj.router.FindEndpoint(sender);
+        if (srcEp->IsValid()) {
+            status = TransportPermission::FilterTransports(srcEp, sender, optsIn.transports, "JoinSessionThread.Run");
+        }
+    }
+
+    if (status == ER_OK) {
+        PermissionMgr::DaemonBusCallPolicy policy = PermissionMgr::GetDaemonBusCallPolicy(joinerEp);
+        bool rejectCall = false;
+        if (policy == PermissionMgr::STDBUSCALL_SHOULD_REJECT) {
+            rejectCall = true;
+        } else if (policy == PermissionMgr::STDBUSCALL_ALLOW_ACCESS_SERVICE_LOCAL) {
+            optsIn.transports &= TRANSPORT_LOCAL;
+            QCC_DbgPrintf(("The sender endpoint is only allowed to use local transport."));
+        }
+
+        if (rejectCall) {
+            QCC_DbgPrintf(("The sender endpoint is not allowed to call JoinSession()"));
+            replyCode = ALLJOYN_JOINSESSION_REPLY_REJECTED;
+            /* Reply to request */
+            MsgArg replyArgs[3];
+            replyArgs[0].Set("u", replyCode);
+            replyArgs[1].Set("u", id);
+            SetSessionOpts(optsOut, replyArgs[2]);
+            status = ajObj.MethodReply(msg, replyArgs, ArraySize(replyArgs));
+            QCC_DbgPrintf(("AllJoynObj::JoinSession(%d) returned (%d,%u) (status=%s)", sessionPort, replyCode, id, QCC_StatusText(status)));
+            return 0;
+        }
     }
 
     ajObj.AcquireLocks();
 
-    // do not let a session creator join itself
+    /* Do not let a session creator join itself */
     SessionMapType::iterator it = ajObj.SessionMapLowerBound(sender, 0);
-    BusEndpoint* hostEp = ajObj.router.FindEndpoint(sessionHost);
-    if (hostEp != NULL) {
+    BusEndpoint hostEp = ajObj.router.FindEndpoint(sessionHost);
+    if (hostEp->IsValid()) {
         while ((it != ajObj.sessionMap.end()) && (it->first.first == sender) && (it->first.second == 0)) {
-            BusEndpoint* sessionEp = ajObj.router.FindEndpoint(it->second.sessionHost);
-            if (hostEp == sessionEp) {
+            if (ajObj.router.FindEndpoint(it->second.sessionHost) == hostEp) {
                 QCC_DbgTrace(("JoinSession(): cannot join your own session"));
                 replyCode = ALLJOYN_JOINSESSION_REPLY_ALREADY_JOINED;
                 break;
@@ -482,17 +548,22 @@ ThreadReturn STDCALL AllJoynObj::JoinSessionThread::RunJoin()
             replyCode = ALLJOYN_JOINSESSION_REPLY_FAILED;
             QCC_DbgTrace(("JoinSession(<bad_args>"));
         }
-    } else {
+    } else if (replyCode == ALLJOYN_JOINSESSION_REPLY_SUCCESS) {
         QCC_DbgTrace(("JoinSession(%d, <%u, 0x%x, 0x%x>)", sessionPort, optsIn.traffic, optsIn.proximity, optsIn.transports));
 
         /* Decide how to proceed based on the session endpoint existence/type */
-        RemoteEndpoint* b2bEp = NULL;
-        BusEndpoint* ep = sessionHost ? ajObj.router.FindEndpoint(sessionHost) : NULL;
-        VirtualEndpoint* vSessionEp = (ep && (ep->GetEndpointType() == BusEndpoint::ENDPOINT_TYPE_VIRTUAL)) ? static_cast<VirtualEndpoint*>(ep) : NULL;
-        BusEndpoint* rSessionEp = (ep && ((ep->GetEndpointType() == BusEndpoint::ENDPOINT_TYPE_REMOTE) ||
-                                          (ep->GetEndpointType() == BusEndpoint::ENDPOINT_TYPE_NULL))) ? ep : NULL;
+        VirtualEndpoint vSessionEp;
 
-        if (rSessionEp) {
+        if (sessionHost) {
+            BusEndpoint ep = ajObj.router.FindEndpoint(sessionHost);
+            if (ep->GetEndpointType() == ENDPOINT_TYPE_VIRTUAL) {
+                vSessionEp = VirtualEndpoint::cast(ep);
+            } else if ((ep->GetEndpointType() == ENDPOINT_TYPE_REMOTE) || (ep->GetEndpointType() == ENDPOINT_TYPE_NULL) || (ep->GetEndpointType() == ENDPOINT_TYPE_LOCAL)) {
+                rSessionEp = ep;
+            }
+        }
+
+        if (rSessionEp->IsValid()) {
             /* Session is with another locally connected attachment */
 
             /* Find creator in session map */
@@ -500,30 +571,31 @@ ThreadReturn STDCALL AllJoynObj::JoinSessionThread::RunJoin()
             bool foundSessionMapEntry = false;
             SessionMapType::iterator sit = ajObj.SessionMapLowerBound(creatorName, 0);
             while ((sit != ajObj.sessionMap.end()) && (creatorName == sit->first.first)) {
-                if ((sit->first.second == 0) && (sit->second.sessionHost == creatorName) && (sit->second.sessionPort == sessionPort)) {
-                    sme = sit->second;
-                    foundSessionMapEntry = true;
-                    if (!sme.opts.isMultipoint) {
-                        break;
-                    }
-                } else if ((sit->first.second != 0) && (sit->second.sessionHost == creatorName) && (sit->second.sessionPort == sessionPort)) {
-                    /* Check if this joiner has already joined and reject in that case */
-                    vector<String>::iterator mit = sit->second.memberNames.begin();
-                    while (mit != sit->second.memberNames.end()) {
-                        if (*mit == sender) {
-                            foundSessionMapEntry = false;
-                            replyCode = ALLJOYN_JOINSESSION_REPLY_ALREADY_JOINED;
+                if ((sit->second.sessionHost == creatorName) && (sit->second.sessionPort == sessionPort)) {
+                    if (sit->first.second == 0) {
+                        sme = sit->second;
+                        foundSessionMapEntry = true;
+                        if (!sme.opts.isMultipoint) {
                             break;
                         }
-                        ++mit;
+                    } else {
+                        /* Check if this joiner has already joined and reject in that case */
+                        vector<String>::iterator mit = sit->second.memberNames.begin();
+                        while (mit != sit->second.memberNames.end()) {
+                            if (*mit == sender) {
+                                foundSessionMapEntry = false;
+                                replyCode = ALLJOYN_JOINSESSION_REPLY_ALREADY_JOINED;
+                                break;
+                            }
+                            ++mit;
+                        }
+                        sme = sit->second;
                     }
-                    sme = sit->second;
                 }
                 ++sit;
             }
 
-            BusEndpoint* joinerEp = ajObj.router.FindEndpoint(sender);
-            if (joinerEp && foundSessionMapEntry) {
+            if (joinerEp->IsValid() && foundSessionMapEntry) {
                 bool isAccepted = false;
                 SessionId newSessionId = sme.id;
                 if (!sme.opts.IsCompatible(optsIn)) {
@@ -542,6 +614,10 @@ ThreadReturn STDCALL AllJoynObj::JoinSessionThread::RunJoin()
                     sme.id = newSessionId;
 
                     if (!ajObj.SessionMapFind(sme.endpointName, sme.id)) {
+                        /* Set isInitializing to true, to ensure that this entry is not deleted
+                         * while the join session is in progress
+                         */
+                        sme.isInitializing = true;
                         ajObj.SessionMapInsert(sme);
                         hasSessionMapPlaceholder = true;
                     }
@@ -553,15 +629,12 @@ ThreadReturn STDCALL AllJoynObj::JoinSessionThread::RunJoin()
                         QCC_LogError(status, ("SendAcceptSession failed"));
                         replyCode = ALLJOYN_JOINSESSION_REPLY_FAILED;
                     }
-
-                    /* Re-lock and reacquire */
                     ajObj.AcquireLocks();
-                    if (status == ER_OK) {
-                        joinerEp = ajObj.router.FindEndpoint(sender);
-                        if (!joinerEp) {
-                            replyCode = ALLJOYN_JOINSESSION_REPLY_FAILED;
-                            QCC_LogError(ER_FAIL, ("Joiner %s disappeared while joining", sender.c_str()));
-                        }
+
+                    /* Check the session didn't go away during the join attempt */
+                    if (!joinerEp->IsValid()) {
+                        replyCode = ALLJOYN_JOINSESSION_REPLY_FAILED;
+                        QCC_LogError(ER_FAIL, ("Joiner %s disappeared while joining", sender.c_str()));
                     }
 
                     /* Cleanup failed raw session entry in sessionMap */
@@ -574,8 +647,8 @@ ThreadReturn STDCALL AllJoynObj::JoinSessionThread::RunJoin()
                         replyCode = ALLJOYN_JOINSESSION_REPLY_REJECTED;
                     } else if (sme.opts.traffic == SessionOpts::TRAFFIC_MESSAGES) {
                         /* setup the forward and reverse routes through the local daemon */
-                        RemoteEndpoint* tEp = NULL;
-                        status = ajObj.router.AddSessionRoute(newSessionId, *joinerEp, NULL, *rSessionEp, tEp);
+                        RemoteEndpoint tEp;
+                        status = ajObj.router.AddSessionRoute(newSessionId, joinerEp, NULL, rSessionEp, tEp);
                         if (status != ER_OK) {
                             replyCode = ALLJOYN_JOINSESSION_REPLY_FAILED;
                             QCC_LogError(status, ("AddSessionRoute(%u, %s, NULL, %s, tEp) failed", newSessionId, sender.c_str(), rSessionEp->GetUniqueName().c_str()));
@@ -585,13 +658,13 @@ ThreadReturn STDCALL AllJoynObj::JoinSessionThread::RunJoin()
                             SessionMapEntry* smEntry = ajObj.SessionMapFind(sme.endpointName, newSessionId);
                             if (smEntry) {
                                 smEntry->memberNames.push_back(sender);
+                                smEntry->isInitializing = false;
                                 sme = *smEntry;
                             } else {
                                 replyCode = ALLJOYN_JOINSESSION_REPLY_FAILED;
                                 status = ER_FAIL;
                                 QCC_LogError(status, ("Failed to find sessionMap entry"));
                             }
-
                             /* Create a joiner side entry in sessionMap */
                             SessionMapEntry joinerSme = sme;
                             joinerSme.endpointName = sender;
@@ -599,19 +672,8 @@ ThreadReturn STDCALL AllJoynObj::JoinSessionThread::RunJoin()
                             ajObj.SessionMapInsert(joinerSme);
                             id = joinerSme.id;
                             optsOut = sme.opts;
-
-                            if (status == ER_OK) {
-                                ajObj.ReleaseLocks();
-                                ajObj.SendJoinSession(sme.sessionPort, newSessionId, sender.c_str(), sme.endpointName.c_str());
-                                ajObj.AcquireLocks();
-                            }
-
-                            /* Send session changed notification */
-                            if (sme.opts.isMultipoint && (status == ER_OK)) {
-                                ajObj.ReleaseLocks();
-                                ajObj.SendMPSessionChanged(newSessionId, sender.c_str(), true, sme.endpointName.c_str());
-                                ajObj.AcquireLocks();
-                            }
+                            optsOut.transports &= optsIn.transports;
+                            sme.id = newSessionId;
                         }
                     } else if ((sme.opts.traffic != SessionOpts::TRAFFIC_MESSAGES) && !sme.opts.isMultipoint) {
                         /* Create a raw socket pair for the two local session participants */
@@ -632,11 +694,7 @@ ThreadReturn STDCALL AllJoynObj::JoinSessionThread::RunJoin()
                                 ajObj.SessionMapInsert(sme2);
                                 id = sme2.id;
                                 optsOut = sme.opts;
-
-                                // send joined signal
-                                ajObj.ReleaseLocks();
-                                ajObj.SendJoinSession(sme2.sessionPort, id, sender.c_str(), sme.endpointName.c_str());
-                                ajObj.AcquireLocks();
+                                optsOut.transports &= optsIn.transports;
                             } else {
                                 qcc::Close(fds[0]);
                                 qcc::Close(fds[1]);
@@ -663,16 +721,14 @@ ThreadReturn STDCALL AllJoynObj::JoinSessionThread::RunJoin()
             MsgArg membersArg;
 
             /* Check for existing multipoint session */
-            if (vSessionEp && optsIn.isMultipoint) {
-                vSessionEpName = vSessionEp->GetUniqueName();
+            if (vSessionEp->IsValid() && optsIn.isMultipoint) {
                 SessionMapType::iterator it = ajObj.sessionMap.begin();
                 while (it != ajObj.sessionMap.end()) {
-                    if ((it->second.sessionHost == vSessionEpName) && (it->second.sessionPort == sessionPort)) {
+                    if ((it->second.sessionHost == vSessionEp->GetUniqueName()) && (it->second.sessionPort == sessionPort)) {
                         if (it->second.opts.IsCompatible(optsIn)) {
                             b2bEp = vSessionEp->GetBusToBusEndpoint(it->second.id);
-                            if (b2bEp) {
+                            if (b2bEp->IsValid()) {
                                 b2bEp->IncrementRef();
-                                b2bEpName = b2bEp->GetUniqueName();
                                 replyCode = ALLJOYN_JOINSESSION_REPLY_SUCCESS;
                             }
                         } else {
@@ -686,24 +742,39 @@ ThreadReturn STDCALL AllJoynObj::JoinSessionThread::RunJoin()
             }
 
             String busAddr;
-            if (!b2bEp) {
-                /* Step 1: If there is a busAddr from advertisement use it to (possibly) create a physical connection */
+            if (!b2bEp->IsValid()) {
+                /* Step 1a: If there is a busAddr from advertisement use it to (possibly) create a physical connection */
                 vector<String> busAddrs;
                 multimap<String, NameMapEntry>::iterator nmit = ajObj.nameMap.lower_bound(sessionHost);
                 while (nmit != ajObj.nameMap.end() && (nmit->first == sessionHost)) {
                     if (nmit->second.transport & optsIn.transports) {
                         busAddrs.push_back(nmit->second.busAddr);
-                        break;
                     }
                     ++nmit;
                 }
+                /* Step 1b: If no busAddr, see if one exists in the adv alias map */
+                if (busAddrs.empty() && (sessionHost[0] == ':')) {
+                    String rguidStr = String(sessionHost).substr(1, GUID128::SHORT_SIZE);
+                    multimap<String, pair<String, TransportMask> >::iterator ait = ajObj.advAliasMap.lower_bound(rguidStr);
+                    while ((ait != ajObj.advAliasMap.end()) && (ait->first == rguidStr)) {
+                        if ((ait->second.second & optsIn.transports) != 0) {
+                            multimap<String, NameMapEntry>::iterator nmit2 = ajObj.nameMap.lower_bound(ait->second.first);
+                            while (nmit2 != ajObj.nameMap.end() && (nmit2->first == ait->second.first)) {
+                                if ((nmit2->second.transport & ait->second.second & optsIn.transports) != 0) {
+                                    busAddrs.push_back(nmit2->second.busAddr);
+                                }
+                                ++nmit2;
+                            }
+                        }
+                        ++ait;
+                    }
+                }
                 ajObj.ReleaseLocks();
-
                 /*
-                 * Step 1b: If no advertisement (busAddr) and we are connected to the sesionHost, then ask it directly
+                 * Step 1c: If still no advertisement (busAddr) and we are connected to the sesionHost, then ask it directly
                  * for the busAddr
                  */
-                if (vSessionEp && busAddrs.empty()) {
+                if (vSessionEp->IsValid() && busAddrs.empty()) {
                     status = ajObj.SendGetSessionInfo(sessionHost, sessionPort, optsIn, busAddrs);
                     if (status != ER_OK) {
                         busAddrs.clear();
@@ -722,13 +793,13 @@ ThreadReturn STDCALL AllJoynObj::JoinSessionThread::RunJoin()
                                 QCC_DbgPrintf(("AllJoynObj:JoinSessionThread() skip unpermitted transport(%s)", trans->GetTransportName()));
                                 continue;
                             }
-
-                            BusEndpoint* ep;
-                            status = trans->Connect(busAddrs[i].c_str(), optsIn, &ep);
+                            BusEndpoint newEp;
+                            status = trans->Connect(busAddrs[i].c_str(), optsIn, newEp);
                             if (status == ER_OK) {
-                                b2bEp = static_cast<RemoteEndpoint*>(ep);
-                                b2bEp->IncrementRef();
-                                b2bEpName = b2bEp->GetUniqueName();
+                                b2bEp = RemoteEndpoint::cast(newEp);
+                                if (b2bEp->IsValid()) {
+                                    b2bEp->IncrementRef();
+                                }
                                 busAddr = busAddrs[i];
                                 replyCode = ALLJOYN_JOINSESSION_REPLY_SUCCESS;
                                 optsIn.transports  = trans->GetTransportMask();
@@ -752,72 +823,59 @@ ThreadReturn STDCALL AllJoynObj::JoinSessionThread::RunJoin()
 
             /* Step 2: Wait for the new b2b endpoint to have a virtual ep for nextController */
             uint64_t startTime = GetTimestamp64();
-            b2bEp = static_cast<RemoteEndpoint*>(ajObj.router.FindEndpoint(b2bEpName));
             while (replyCode == ALLJOYN_JOINSESSION_REPLY_SUCCESS) {
                 /* Do we route through b2bEp? If so, we're done */
-                ep = b2bEp ? ajObj.router.FindEndpoint(b2bEp->GetRemoteName()) : NULL;
-
-                VirtualEndpoint* vep = (ep && (ep->GetEndpointType() == BusEndpoint::ENDPOINT_TYPE_VIRTUAL)) ? static_cast<VirtualEndpoint*>(ep) : NULL;
-                if (!b2bEp) {
-                    QCC_LogError(ER_FAIL, ("B2B endpoint %s disappeared during JoinSession", b2bEpName.c_str()));
+                if (!b2bEp->IsValid()) {
+                    QCC_LogError(ER_FAIL, ("B2B endpoint %s disappeared during JoinSession", b2bEp->GetUniqueName().c_str()));
                     replyCode = ALLJOYN_JOINSESSION_REPLY_FAILED;
                     break;
-                } else if (vep && vep->CanUseRoute(*b2bEp)) {
+                }
+                VirtualEndpoint vep;
+                if (ajObj.router.FindEndpoint(b2bEp->GetRemoteName(), vep) && vep->CanUseRoute(b2bEp)) {
+                    /* Got a virtual endpoint we can route through */
                     break;
                 }
-
                 /* Otherwise wait */
                 uint64_t now = GetTimestamp64();
                 if (now > (startTime + 30000LL)) {
                     replyCode = ALLJOYN_JOINSESSION_REPLY_FAILED;
-                    QCC_LogError(ER_FAIL, ("JoinSession timed out waiting for %s to appear on %s",
-                                           sessionHost, b2bEp->GetUniqueName().c_str()));
+                    QCC_LogError(ER_FAIL, ("JoinSession timed out waiting for %s to appear on %s", sessionHost, b2bEp->GetUniqueName().c_str()));
                     break;
-                } else {
-                    /* Give up the locks while waiting */
-                    ajObj.ReleaseLocks();
-                    qcc::Sleep(10);
-                    ajObj.AcquireLocks();
-                    /* Re-acquire b2bEp now that we have the lock again */
-                    b2bEp = static_cast<RemoteEndpoint*>(ajObj.router.FindEndpoint(b2bEpName));
                 }
+                /* Give up the locks while waiting */
+                ajObj.ReleaseLocks();
+                qcc::Sleep(10);
+                ajObj.AcquireLocks();
             }
 
             /* Step 3: Send a session attach */
             if (replyCode == ALLJOYN_JOINSESSION_REPLY_SUCCESS) {
                 const String nextControllerName = b2bEp->GetRemoteName();
                 ajObj.ReleaseLocks();
-                status = ajObj.SendAttachSession(sessionPort, sender.c_str(), sessionHost, sessionHost, b2bEpName.c_str(),
+                status = ajObj.SendAttachSession(sessionPort, sender.c_str(), sessionHost, sessionHost, b2bEp,
                                                  nextControllerName.c_str(), 0, busAddr.c_str(), optsIn, replyCode,
                                                  id, optsOut, membersArg);
                 if (status != ER_OK) {
                     QCC_LogError(status, ("AttachSession to %s failed", nextControllerName.c_str()));
                     replyCode = ALLJOYN_JOINSESSION_REPLY_FAILED;
                 }
-                /* Re-acquire locks and endpoints */
+                /* Re-acquire locks */
                 ajObj.AcquireLocks();
-                vSessionEp = static_cast<VirtualEndpoint*>(ajObj.router.FindEndpoint(sessionHost));
-                vSessionEpName = vSessionEp ? vSessionEp->GetUniqueName() : "";
-                if (!vSessionEp) {
+                ajObj.router.FindEndpoint(sessionHost, vSessionEp);
+                if (!vSessionEp->IsValid()) {
                     replyCode = ALLJOYN_JOINSESSION_REPLY_FAILED;
-                    QCC_LogError(ER_FAIL, ("SessionHost endpoint (%s) not found", sessionHost));
-                }
-
-                b2bEp = static_cast<RemoteEndpoint*>(ajObj.router.FindEndpoint(b2bEpName));
-                if (!b2bEp) {
-                    replyCode = ALLJOYN_JOINSESSION_REPLY_FAILED;
-                    QCC_LogError(ER_FAIL, ("SessionHost b2bEp (%s) disappeared during join", b2bEpName.c_str()));
+                    QCC_LogError(ER_BUS_NO_ENDPOINT, ("SessionHost endpoint (%s) not found", sessionHost));
                 }
             }
 
             /* If session was successful, Add two-way session routes to the table */
             if (replyCode == ALLJOYN_JOINSESSION_REPLY_SUCCESS) {
-                BusEndpoint* joinerEp = ajObj.router.FindEndpoint(sender);
-                if (joinerEp) {
-                    status = ajObj.router.AddSessionRoute(id, *joinerEp, NULL, *vSessionEp, b2bEp, b2bEp ? NULL : &optsOut);
+                if (joinerEp->IsValid()) {
+                    BusEndpoint busEndpoint = BusEndpoint::cast(vSessionEp);
+                    status = ajObj.router.AddSessionRoute(id, joinerEp, NULL, busEndpoint, b2bEp, b2bEp->IsValid() ? NULL : &optsOut);
                     if (status != ER_OK) {
                         replyCode = ALLJOYN_JOINSESSION_REPLY_FAILED;
-                        QCC_LogError(status, ("AddSessionRoute(%u, %s, NULL, %s, %s, %s) failed", id, sender.c_str(), vSessionEp->GetUniqueName().c_str(), b2bEp ? b2bEp->GetUniqueName().c_str() : "NULL", b2bEp ? "NULL" : "opts"));
+                        QCC_LogError(status, ("AddSessionRoute(%u, %s, NULL, %s, %s, %s) failed", id, sender.c_str(), vSessionEp->GetUniqueName().c_str(), b2bEp->GetUniqueName().c_str(), b2bEp->IsValid() ? "NULL" : "opts"));
                     }
                 } else {
                     replyCode = ALLJOYN_JOINSESSION_REPLY_FAILED;
@@ -845,22 +903,18 @@ ThreadReturn STDCALL AllJoynObj::JoinSessionThread::RunJoin()
 
             /* If a raw sesssion was requested, then teardown the new b2bEp to use it for a raw stream */
             if ((replyCode == ALLJOYN_JOINSESSION_REPLY_SUCCESS) && (optsOut.traffic != SessionOpts::TRAFFIC_MESSAGES)) {
-                /*
-                 * TODO - it looks to like sme is already the session map entry we are looking for
-                 * so the find is redundant.
-                 */
                 SessionMapEntry* smEntry = ajObj.SessionMapFind(sender, id);
                 if (smEntry) {
-                    /* IncrementRefs and Release locks before shutting down endpoint and reacquire after.
-                     * This is to avoid any deadlock that might take place if
-                     * the endpoint tries to call PushMessage before joining itself
-                     */
-                    b2bEp->IncrementPushCount();
                     ajObj.ReleaseLocks();
-                    status = ajObj.ShutdownEndpoint(*b2bEp, smEntry->fd);
-                    b2bEp->DecrementPushCount();
+                    status = ajObj.ShutdownEndpoint(b2bEp, smEntry->fd);
                     ajObj.AcquireLocks();
-                    b2bEp = static_cast<RemoteEndpoint*>(ajObj.router.FindEndpoint(b2bEpName));
+                    smEntry = ajObj.SessionMapFind(sender, id);
+                    if (smEntry) {
+                        smEntry->isRawReady = true;
+                    } else {
+                        status = ER_FAIL;
+                        QCC_LogError(status, ("Failed to find SessionMapEntry"));
+                    }
 
                     if (status != ER_OK) {
                         QCC_LogError(status, ("Failed to shutdown remote endpoint for raw usage"));
@@ -871,14 +925,13 @@ ThreadReturn STDCALL AllJoynObj::JoinSessionThread::RunJoin()
                     replyCode = ALLJOYN_JOINSESSION_REPLY_FAILED;
                 }
             }
-
             /* If session was unsuccessful, cleanup sessionMap */
             if (sessionMapEntryCreated && (replyCode != ALLJOYN_JOINSESSION_REPLY_SUCCESS)) {
                 ajObj.SessionMapErase(sme);
             }
 
             /* Cleanup b2bEp if its ref hasn't been incremented */
-            if (b2bEp) {
+            if (b2bEp->IsValid()) {
                 b2bEp->DecrementRef();
             }
         }
@@ -892,23 +945,22 @@ ThreadReturn STDCALL AllJoynObj::JoinSessionThread::RunJoin()
             if (member == sender) {
                 continue;
             }
-            BusEndpoint* joinerEp = ajObj.router.FindEndpoint(sender);
-            BusEndpoint* memberEp = ajObj.router.FindEndpoint(member);
-            RemoteEndpoint* memberB2BEp = NULL;
-            if (memberEp && (memberEp->GetEndpointType() == BusEndpoint::ENDPOINT_TYPE_VIRTUAL)) {
+            BusEndpoint memberEp = ajObj.router.FindEndpoint(member);
+            RemoteEndpoint memberB2BEp;
+            if (memberEp->GetEndpointType() == ENDPOINT_TYPE_VIRTUAL) {
                 /* Endpoint is not served directly by this daemon so forward the attach using existing b2bEp connection with session creator */
-                VirtualEndpoint* vMemberEp = static_cast<VirtualEndpoint*>(memberEp);
-                if (b2bEpName.empty()) {
+                if (!b2bEp->IsValid()) {
+                    VirtualEndpoint vMemberEp = VirtualEndpoint::cast(memberEp);
                     /* Local session creator */
                     memberB2BEp = vMemberEp->GetBusToBusEndpoint(id);
-                    if (memberB2BEp) {
-                        b2bEpName = memberB2BEp->GetUniqueName();
+                    if (memberB2BEp->IsValid()) {
+                        b2bEp = memberB2BEp;
                     }
                 } else {
                     /* Remote session creator */
-                    memberB2BEp = static_cast<RemoteEndpoint*>(ajObj.router.FindEndpoint(b2bEpName));
+                    memberB2BEp = b2bEp;
                 }
-                if (memberB2BEp) {
+                if (memberB2BEp->IsValid()) {
                     MsgArg tMembersArg;
                     SessionId tId;
                     SessionOpts tOpts;
@@ -919,7 +971,7 @@ ThreadReturn STDCALL AllJoynObj::JoinSessionThread::RunJoin()
                                                      sender.c_str(),
                                                      sessionHost,
                                                      member.c_str(),
-                                                     memberB2BEp->GetUniqueName().c_str(),
+                                                     memberB2BEp,
                                                      nextControllerName.c_str(),
                                                      id,
                                                      "",
@@ -929,11 +981,6 @@ ThreadReturn STDCALL AllJoynObj::JoinSessionThread::RunJoin()
                                                      tOpts,
                                                      tMembersArg);
                     ajObj.AcquireLocks();
-
-                    /* Reacquire endpoints since locks were given up */
-                    joinerEp = ajObj.router.FindEndpoint(sender);
-                    memberEp = ajObj.router.FindEndpoint(member);
-                    memberB2BEp = static_cast<RemoteEndpoint*>(ajObj.router.FindEndpoint(b2bEpName));
                     if (status != ER_OK) {
                         QCC_LogError(status, ("Failed to attach session %u to %s", id, member.c_str()));
                     } else if (tReplyCode != ALLJOYN_JOINSESSION_REPLY_SUCCESS) {
@@ -942,36 +989,32 @@ ThreadReturn STDCALL AllJoynObj::JoinSessionThread::RunJoin()
                     } else if (id != tId) {
                         status = ER_FAIL;
                         QCC_LogError(status, ("Session id mismatch (expected=%u, actual=%u)", id, tId));
-                    } else if (!joinerEp || !memberB2BEp || !memberB2BEp) {
+                    } else if (!joinerEp->IsValid() || !memberB2BEp->IsValid() || !memberB2BEp->IsValid()) {
                         status = ER_FAIL;
                         QCC_LogError(status, ("joiner, memberEp or memberB2BEp disappeared during join"));
                     }
                 } else {
                     status = ER_BUS_BAD_SESSION_OPTS;
-                    QCC_LogError(status, ("Unable to add existing member %s to session %u", vMemberEp->GetUniqueName().c_str(), id));
+                    QCC_LogError(status, ("Unable to add existing member %s to session %u", memberEp->GetUniqueName().c_str(), id));
                 }
-            } else if (memberEp && (memberEp->GetEndpointType() != BusEndpoint::ENDPOINT_TYPE_VIRTUAL)) {
+            } else if (memberEp->IsValid()) {
                 /* Add joiner to any local member's sessionMap entry  since no AttachSession is sent */
                 SessionMapEntry* smEntry = ajObj.SessionMapFind(member, id);
                 if (smEntry) {
                     smEntry->memberNames.push_back(sender);
                 }
-
                 /* Multipoint session member is local to this daemon. Send MPSessionChanged */
                 if (optsOut.isMultipoint) {
                     ajObj.ReleaseLocks();
                     ajObj.SendMPSessionChanged(id, sender.c_str(), true, member.c_str());
                     ajObj.AcquireLocks();
-                    joinerEp = ajObj.router.FindEndpoint(sender);
-                    memberEp = ajObj.router.FindEndpoint(member);
-                    memberB2BEp = static_cast<RemoteEndpoint*>(ajObj.router.FindEndpoint(b2bEpName));
                 }
             }
             /* Add session routing */
-            if (memberEp && joinerEp && (status == ER_OK)) {
-                status = ajObj.router.AddSessionRoute(id, *joinerEp, NULL, *memberEp, memberB2BEp);
+            if (memberEp->IsValid() && joinerEp->IsValid() && (status == ER_OK)) {
+                status = ajObj.router.AddSessionRoute(id, joinerEp, NULL, memberEp, memberB2BEp);
                 if (status != ER_OK) {
-                    QCC_LogError(status, ("AddSessionRoute(%u, %s, NULL, %s, %s) failed", id, sender.c_str(), memberEp->GetUniqueName().c_str(), memberB2BEp ? memberB2BEp->GetUniqueName().c_str() : "<none>"));
+                    QCC_LogError(status, ("AddSessionRoute(%u, %s, NULL, %s, %s) failed", id, sender.c_str(), memberEp->GetUniqueName().c_str(), memberB2BEp->GetUniqueName().c_str()));
                 }
             }
         }
@@ -989,6 +1032,15 @@ ThreadReturn STDCALL AllJoynObj::JoinSessionThread::RunJoin()
     /* Log error if reply could not be sent */
     if (ER_OK != status) {
         QCC_LogError(status, ("Failed to respond to org.alljoyn.Bus.JoinSession"));
+    }
+
+    /* Send SessionJoined to creator if creator is local since RunAttach does not run in this case */
+    if ((status == ER_OK) && (replyCode == ALLJOYN_JOINSESSION_REPLY_SUCCESS) && rSessionEp->IsValid()) {
+        ajObj.SendSessionJoined(sme.sessionPort, sme.id, sender.c_str(), sme.endpointName.c_str());
+        /* If session is multipoint, send MPSessionChanged to sessionHost */
+        if (sme.opts.isMultipoint) {
+            ajObj.SendMPSessionChanged(sme.id, sender.c_str(), true, sme.endpointName.c_str());
+        }
     }
 
     /* Send a series of MPSessionChanged to "catch up" the new joiner */
@@ -1030,6 +1082,7 @@ void AllJoynObj::JoinSessionThread::ThreadExit(Thread* thread)
     }
     ajObj.joinSessionThreadsLock.Unlock(MUTEX_CONTEXT);
     if (deleteMe) {
+        deleteMe->Join();
         delete deleteMe;
     } else {
         QCC_LogError(ER_FAIL, ("Internal error: JoinSessionThread not found on list"));
@@ -1148,8 +1201,8 @@ qcc::ThreadReturn STDCALL AllJoynObj::JoinSessionThread::RunAttach()
     const char* srcB2B;
     const char* busAddr;
     SessionOpts optsIn;
-    RemoteEndpoint* srcB2BEp = NULL;
-    String b2bEpName;
+    RemoteEndpoint srcB2BEp;
+    RemoteEndpoint b2bEp;
     String srcStr;
     String destStr;
     bool newSME = false;
@@ -1161,6 +1214,7 @@ qcc::ThreadReturn STDCALL AllJoynObj::JoinSessionThread::RunAttach()
     QStatus status = MsgArg::Get(args, 6, "qsssss", &sessionPort, &src, &sessionHost, &dest, &srcB2B, &busAddr);
     const String srcB2BStr = srcB2B;
 
+    bool sendSessionJoined = false;
     if (status == ER_OK) {
         status = GetSessionOpts(args[6], optsIn);
     }
@@ -1177,34 +1231,32 @@ qcc::ThreadReturn STDCALL AllJoynObj::JoinSessionThread::RunAttach()
                       dest, srcB2B, busAddr, optsIn.traffic, optsIn.proximity, optsIn.transports));
 
         ajObj.AcquireLocks();
-        BusEndpoint* destEp = ajObj.router.FindEndpoint(destStr);
-
         /*
          * If there is an outstanding join involving (sessionHost,port), then destEp may not be valid yet.
          * Essentially, someone else might know we are a multipoint session member before we do.
          */
-        if (!destEp || ((destEp->GetEndpointType() != BusEndpoint::ENDPOINT_TYPE_REMOTE) &&
-                        (destEp->GetEndpointType() != BusEndpoint::ENDPOINT_TYPE_NULL) &&
-                        (destEp->GetEndpointType() != BusEndpoint::ENDPOINT_TYPE_LOCAL))) {
+        BusEndpoint destEp = ajObj.router.FindEndpoint(destStr);
+        if ((destEp->GetEndpointType() != ENDPOINT_TYPE_REMOTE) && (destEp->GetEndpointType() != ENDPOINT_TYPE_NULL) && (destEp->GetEndpointType() != ENDPOINT_TYPE_LOCAL)) {
+            /* Release locks while waiting */
+            ajObj.ReleaseLocks();
             qcc::Sleep(500);
+            ajObj.AcquireLocks();
             destEp = ajObj.router.FindEndpoint(destStr);
         }
 
         /* Determine if the dest is local to this daemon */
-        if (destEp && ((destEp->GetEndpointType() == BusEndpoint::ENDPOINT_TYPE_REMOTE) ||
-                       (destEp->GetEndpointType() == BusEndpoint::ENDPOINT_TYPE_NULL) ||
-                       (destEp->GetEndpointType() == BusEndpoint::ENDPOINT_TYPE_LOCAL))) {
+        if ((destEp->GetEndpointType() == ENDPOINT_TYPE_REMOTE) || (destEp->GetEndpointType() == ENDPOINT_TYPE_NULL) || (destEp->GetEndpointType() == ENDPOINT_TYPE_LOCAL)) {
             /* This daemon serves dest directly */
             /* Check for a session in the session map */
             bool foundSessionMapEntry = false;
             String destUniqueName = destEp->GetUniqueName();
-            BusEndpoint* sessionHostEp = ajObj.router.FindEndpoint(sessionHost);
+            BusEndpoint sessionHostEp = ajObj.router.FindEndpoint(sessionHost);
             SessionMapType::iterator sit = ajObj.SessionMapLowerBound(destUniqueName, 0);
             replyCode = ALLJOYN_JOINSESSION_REPLY_SUCCESS;
             while ((sit != ajObj.sessionMap.end()) && (sit->first.first == destUniqueName)) {
-                BusEndpoint* creatorEp = ajObj.router.FindEndpoint(sit->second.sessionHost);
+                BusEndpoint creatorEp = ajObj.router.FindEndpoint(sit->second.sessionHost);
                 sme = sit->second;
-                if ((sme.sessionPort == sessionPort) && sessionHostEp && (creatorEp == sessionHostEp)) {
+                if ((sme.sessionPort == sessionPort) && sessionHostEp->IsValid() && (creatorEp == sessionHostEp)) {
                     if (sit->second.opts.isMultipoint && (sit->first.second == 0)) {
                         /* Session is multipoint. Look for an existing (already joined) session */
                         while ((sit != ajObj.sessionMap.end()) && (sit->first.first == destUniqueName)) {
@@ -1255,95 +1307,99 @@ qcc::ThreadReturn STDCALL AllJoynObj::JoinSessionThread::RunAttach()
                 optsOut = sme.opts;
             } else {
                 optsOut = sme.opts;
-                BusEndpoint* ep = ajObj.router.FindEndpoint(srcB2BStr);
-                srcB2BEp = (ep && (ep->GetEndpointType() == BusEndpoint::ENDPOINT_TYPE_BUS2BUS)) ? static_cast<RemoteEndpoint*>(ep) : NULL;
+                optsOut.transports &= optsIn.transports;
 
-                if (srcB2BEp) {
-                    VirtualEndpoint* srcEp = &(ajObj.AddVirtualEndpoint(srcStr, *srcB2BEp));
-                    if (status == ER_OK) {
-                        /* Store ep for raw sessions (for future close and fd extract) */
-                        if (optsOut.traffic != SessionOpts::TRAFFIC_MESSAGES) {
-                            SessionMapEntry* smEntry = ajObj.SessionMapFind(sme.endpointName, sme.id);
-                            if (smEntry) {
-                                smEntry->streamingEp = srcB2BEp;
-                            }
+                /* Add virtual endpoint (AddVirtualEndpoint cannot be called with locks) */
+                ajObj.ReleaseLocks();
+                ajObj.AddVirtualEndpoint(srcStr, srcB2BStr);
+                ajObj.AcquireLocks();
+                BusEndpoint tempEp = ajObj.router.FindEndpoint(srcStr);
+                VirtualEndpoint srcEp = VirtualEndpoint::cast(tempEp);
+                tempEp = ajObj.router.FindEndpoint(srcB2BStr);
+                srcB2BEp = RemoteEndpoint::cast(tempEp);
+                if (srcB2BEp->IsValid() && srcEp->IsValid()) {
+                    /* Store ep for raw sessions (for future close and fd extract) */
+                    if (optsOut.traffic != SessionOpts::TRAFFIC_MESSAGES) {
+                        SessionMapEntry* smEntry = ajObj.SessionMapFind(sme.endpointName, sme.id);
+                        if (smEntry) {
+                            smEntry->streamingEp = srcB2BEp;
                         }
+                    }
 
-                        /* If this node is the session creator, give it a chance to accept or reject the new member */
-                        bool isAccepted = true;
-                        BusEndpoint* creatorEp = ajObj.router.FindEndpoint(sme.sessionHost);
+                    /* If this node is the session creator, give it a chance to accept or reject the new member */
+                    bool isAccepted = true;
+                    BusEndpoint creatorEp = ajObj.router.FindEndpoint(sme.sessionHost);
 
-                        if (creatorEp && (destEp == creatorEp)) {
-                            ajObj.ReleaseLocks();
-                            status = ajObj.SendAcceptSession(sme.sessionPort, sme.id, dest, src, optsIn, isAccepted);
-                            if (ER_OK != status) {
-                                replyCode = ALLJOYN_JOINSESSION_REPLY_FAILED;
-                                QCC_LogError(status, ("SendAcceptSession failed"));
-                            }
-                            /* Re-lock and re-acquire */
-                            ajObj.AcquireLocks();
-                            destEp = ajObj.router.FindEndpoint(destStr);
-                            ep = ajObj.router.FindEndpoint(srcB2BStr);
-                            srcB2BEp = (ep && (ep->GetEndpointType() == BusEndpoint::ENDPOINT_TYPE_BUS2BUS)) ? static_cast<RemoteEndpoint*>(ep) : NULL;
-                            srcEp = srcB2BEp ? &(ajObj.AddVirtualEndpoint(srcStr,  *srcB2BEp)) : NULL;
+                    if (creatorEp->IsValid() && (destEp == creatorEp)) {
+                        ajObj.ReleaseLocks();
+                        status = ajObj.SendAcceptSession(sme.sessionPort, sme.id, dest, src, optsIn, isAccepted);
 
-                            if (!destEp || !srcEp) {
-                                QCC_LogError(ER_FAIL, ("%s (%s) disappeared during JoinSession", !destEp ? "destEp" : "srcB2BEp", !destEp ? destStr.c_str() : srcB2BStr.c_str()));
-                                replyCode = ALLJOYN_JOINSESSION_REPLY_FAILED;
-                            }
+                        if (ER_OK != status) {
+                            replyCode = ALLJOYN_JOINSESSION_REPLY_FAILED;
+                            QCC_LogError(status, ("SendAcceptSession failed"));
                         }
+                        /* Add the virtual endpoint */
+                        ajObj.AddVirtualEndpoint(srcStr, srcB2BStr);
 
-                        /* Add new joiner to members */
-                        if (isAccepted && creatorEp && (replyCode == ALLJOYN_JOINSESSION_REPLY_SUCCESS)) {
-                            SessionMapEntry* smEntry = ajObj.SessionMapFind(sme.endpointName, sme.id);
-                            /* Update sessionMap */
-                            if (smEntry) {
-                                smEntry->memberNames.push_back(srcStr);
-                                id = smEntry->id;
-                                destIsLocal = true;
-                                creatorName = creatorEp->GetUniqueName();
-                                replyArgs[3].Set("a$", smEntry->memberNames.size(), &smEntry->memberNames.front());
-                            } else {
-                                replyCode = ALLJOYN_JOINSESSION_REPLY_FAILED;
-                            }
+                        /* Re-lock and re-acquire */
+                        ajObj.AcquireLocks();
+                        if (!destEp->IsValid() || !srcEp->IsValid()) {
+                            QCC_LogError(ER_FAIL, ("%s (%s) disappeared during JoinSession", !destEp->IsValid() ? "destEp" : "srcB2BEp", !destEp->IsValid() ? destStr.c_str() : srcB2BStr.c_str()));
+                            replyCode = ALLJOYN_JOINSESSION_REPLY_FAILED;
+                        }
+                    }
 
-                            /* Add routes for new session */
-                            if (replyCode == ALLJOYN_JOINSESSION_REPLY_SUCCESS) {
-                                if (optsOut.traffic == SessionOpts::TRAFFIC_MESSAGES) {
-                                    RemoteEndpoint* tEp = NULL;
-                                    status = ajObj.router.AddSessionRoute(id, *destEp, tEp, *srcEp, srcB2BEp);
-                                    if (ER_OK != status) {
-                                        QCC_LogError(status, ("AddSessionRoute(%u, %s, NULL, %s, %s) failed", id, dest, srcEp->GetUniqueName().c_str(), srcB2BEp ? srcB2BEp->GetUniqueName().c_str() : "NULL"));
-                                    }
-                                }
-
-                                // only send to creator!
-                                if (ER_OK == status && creatorEp && (destEp == creatorEp)) {
-                                    ajObj.ReleaseLocks();
-                                    ajObj.SendJoinSession(sme.sessionPort, sme.id, src, sme.endpointName.c_str());
-                                    ajObj.AcquireLocks();
-                                }
-                            }
+                    /* Add new joiner to members */
+                    if (isAccepted && creatorEp->IsValid() && (replyCode == ALLJOYN_JOINSESSION_REPLY_SUCCESS)) {
+                        SessionMapEntry* smEntry = ajObj.SessionMapFind(sme.endpointName, sme.id);
+                        /* Update sessionMap */
+                        if (smEntry) {
+                            smEntry->memberNames.push_back(srcStr);
+                            id = smEntry->id;
+                            destIsLocal = true;
+                            creatorName = creatorEp->GetUniqueName();
+                            replyArgs[3].Set("a$", smEntry->memberNames.size(), &smEntry->memberNames.front());
                         } else {
-                            replyCode =  ALLJOYN_JOINSESSION_REPLY_REJECTED;
+                            replyCode = ALLJOYN_JOINSESSION_REPLY_FAILED;
                         }
+
+                        /* Add routes for new session */
+                        if (replyCode == ALLJOYN_JOINSESSION_REPLY_SUCCESS) {
+                            if (optsOut.traffic == SessionOpts::TRAFFIC_MESSAGES) {
+                                BusEndpoint busEndpoint = BusEndpoint::cast(srcEp);
+                                status = ajObj.router.AddSessionRoute(id, destEp, NULL, busEndpoint, srcB2BEp);
+                                if (ER_OK != status) {
+                                    QCC_LogError(status, ("AddSessionRoute(%u, %s, NULL, %s, %s) failed", id, dest, srcEp->GetUniqueName().c_str(), srcB2BEp->GetUniqueName().c_str()));
+                                }
+                            }
+
+                            /* Send SessionJoined to creator */
+                            if (ER_OK == status && creatorEp->IsValid() && (destEp == creatorEp)) {
+                                sendSessionJoined = true;
+                            }
+                        }
+                    } else {
+                        replyCode =  ALLJOYN_JOINSESSION_REPLY_REJECTED;
                     }
                 } else {
                     status = ER_FAIL;
                     replyCode = ALLJOYN_JOINSESSION_REPLY_FAILED;
-                    QCC_LogError(status, ("Cannot locate srcB2BEp(%p, src=%s)", srcB2BEp, srcB2BStr.c_str()));
+                    if (!srcB2BEp->IsValid()) {
+                        QCC_LogError(status, ("Cannot locate srcB2BEp(%s)", srcB2BStr.c_str()));
+                    }
+                    if (!srcEp->IsValid()) {
+                        QCC_LogError(status, ("Cannot locate srcEp(%s)", srcStr.c_str()));
+                    }
                 }
             }
         } else {
             /* This daemon will attempt to route indirectly to dest */
-            RemoteEndpoint* b2bEp = NULL;
-            if ((busAddr[0] == '\0') && (msg->GetSessionId() != 0) && destEp && (destEp->GetEndpointType() == BusEndpoint::ENDPOINT_TYPE_VIRTUAL)) {
+            if ((busAddr[0] == '\0') && (msg->GetSessionId() != 0) && (destEp->GetEndpointType() == ENDPOINT_TYPE_VIRTUAL)) {
                 /* This is a secondary (multipoint) attach.
                  * Forward the attach to the dest over the existing session id's B2BEp */
-                VirtualEndpoint*vep = static_cast<VirtualEndpoint*>(destEp);
+                VirtualEndpoint vep = VirtualEndpoint::cast(destEp);
                 b2bEp = vep->GetBusToBusEndpoint(msg->GetSessionId());
-                b2bEpName = b2bEp ? b2bEp->GetUniqueName() : "";
-                if (b2bEp) {
+                if (b2bEp->IsValid()) {
                     b2bEp->IncrementRef();
                 }
             } else if (busAddr[0] != '\0') {
@@ -1354,13 +1410,14 @@ qcc::ThreadReturn STDCALL AllJoynObj::JoinSessionThread::RunAttach()
                     replyCode = ALLJOYN_JOINSESSION_REPLY_UNREACHABLE;
                 } else {
                     ajObj.ReleaseLocks();
-                    BusEndpoint* ep;
-                    status = trans->Connect(busAddr, optsIn, &ep);
+                    BusEndpoint ep;
+                    status = trans->Connect(busAddr, optsIn, ep);
                     ajObj.AcquireLocks();
                     if (status == ER_OK) {
-                        b2bEp = static_cast<RemoteEndpoint*>(ep);
-                        b2bEp->IncrementRef();
-                        b2bEpName = b2bEp->GetUniqueName();
+                        b2bEp = RemoteEndpoint::cast(ep);
+                        if (b2bEp->IsValid()) {
+                            b2bEp->IncrementRef();
+                        }
                     } else {
                         QCC_LogError(status, ("trans->Connect(%s) failed", busAddr));
                         replyCode = ALLJOYN_JOINSESSION_REPLY_CONNECT_FAILED;
@@ -1368,7 +1425,7 @@ qcc::ThreadReturn STDCALL AllJoynObj::JoinSessionThread::RunAttach()
                 }
             }
 
-            if (b2bEpName.empty()) {
+            if (!b2bEp->IsValid()) {
                 replyCode = ALLJOYN_JOINSESSION_REPLY_NO_SESSION;
             } else {
                 /* Forward AttachSession to next hop */
@@ -1378,27 +1435,24 @@ qcc::ThreadReturn STDCALL AllJoynObj::JoinSessionThread::RunAttach()
 
                 /* Send AttachSession */
                 ajObj.ReleaseLocks();
-                status = ajObj.SendAttachSession(sessionPort, src, sessionHost, dest, b2bEpName.c_str(), nextControllerName.c_str(),
+                status = ajObj.SendAttachSession(sessionPort, src, sessionHost, dest, b2bEp, nextControllerName.c_str(),
                                                  msg->GetSessionId(), busAddr, optsIn, replyCode, tempId, tempOpts, replyArgs[3]);
                 ajObj.AcquireLocks();
-                b2bEp = static_cast<RemoteEndpoint*>(ajObj.router.FindEndpoint(b2bEpName));
 
                 /* If successful, add bi-directional session routes */
                 if ((status == ER_OK) && (replyCode == ALLJOYN_JOINSESSION_REPLY_SUCCESS)) {
 
                     /* Wait for dest to appear with a route through b2bEp */
                     uint64_t startTime = GetTimestamp64();
-                    VirtualEndpoint* vDestEp = NULL;
+                    VirtualEndpoint vDestEp;
                     while (replyCode == ALLJOYN_JOINSESSION_REPLY_SUCCESS) {
                         /* Does vSessionEp route through b2bEp? If so, we're done */
-                        BusEndpoint* ep = ajObj.router.FindEndpoint(destStr);
-                        vDestEp = (ep && (ep->GetEndpointType() == BusEndpoint::ENDPOINT_TYPE_VIRTUAL)) ? static_cast<VirtualEndpoint*>(ep) : NULL;
-                        b2bEp = static_cast<RemoteEndpoint*>(ajObj.router.FindEndpoint(b2bEpName));
-                        if (!b2bEp) {
+                        if (!b2bEp->IsValid()) {
                             QCC_LogError(ER_FAIL, ("B2B endpoint disappeared during AttachSession"));
                             replyCode = ALLJOYN_JOINSESSION_REPLY_FAILED;
                             break;
-                        } else if (vDestEp && vDestEp->CanUseRoute(*b2bEp)) {
+                        }
+                        if (ajObj.router.FindEndpoint(destStr, vDestEp) && vDestEp->CanUseRoute(b2bEp)) {
                             break;
                         }
                         /* Otherwise wait */
@@ -1414,29 +1468,41 @@ qcc::ThreadReturn STDCALL AllJoynObj::JoinSessionThread::RunAttach()
                             ajObj.AcquireLocks();
                         }
                     }
-                    BusEndpoint* ep = ajObj.router.FindEndpoint(srcB2BStr);
-                    RemoteEndpoint* srcB2BEp2 = (ep && (ep->GetEndpointType() == BusEndpoint::ENDPOINT_TYPE_BUS2BUS)) ? static_cast<RemoteEndpoint*>(ep) : NULL;
-                    VirtualEndpoint* srcEp = srcB2BEp2 ? &(ajObj.AddVirtualEndpoint(srcStr, *srcB2BEp2)) : NULL;
+
+                    /* Add virtual endpoint */
+                    ajObj.ReleaseLocks();
+                    ajObj.AddVirtualEndpoint(srcStr, srcB2BStr);
+
+                    /* Relock and reacquire */
+                    ajObj.AcquireLocks();
+                    BusEndpoint tempEp = ajObj.router.FindEndpoint(srcStr);
+                    VirtualEndpoint srcEp = VirtualEndpoint::cast(tempEp);
+                    tempEp = ajObj.router.FindEndpoint(srcB2BStr);
+                    srcB2BEp = RemoteEndpoint::cast(tempEp);
                     /* Add bi-directional session routes */
-                    if (srcB2BEp2 && srcEp && vDestEp && b2bEp) {
+                    if (srcB2BEp->IsValid() && srcEp->IsValid() && vDestEp->IsValid() && b2bEp->IsValid()) {
                         id = tempId;
                         optsOut = tempOpts;
-                        status = ajObj.router.AddSessionRoute(id, *vDestEp, b2bEp, *srcEp, srcB2BEp2);
+                        BusEndpoint busEndpointDest = BusEndpoint::cast(vDestEp);
+                        BusEndpoint busEndpointSrc = BusEndpoint::cast(srcEp);
+                        status = ajObj.router.AddSessionRoute(id, busEndpointDest, &b2bEp, busEndpointSrc, srcB2BEp);
                         if (status != ER_OK) {
-                            QCC_LogError(status, ("AddSessionRoute(%u, %s, %s, %s) failed", id, dest, b2bEp->GetUniqueName().c_str(), srcEp->GetUniqueName().c_str(), srcB2BEp2->GetUniqueName().c_str()));
+                            QCC_LogError(status, ("AddSessionRoute(%u, %s, %s, %s) failed", id, dest, b2bEp->GetUniqueName().c_str(), srcEp->GetUniqueName().c_str(), srcB2BEp->GetUniqueName().c_str()));
                         }
                     } else {
                         replyCode = ALLJOYN_JOINSESSION_REPLY_FAILED;
                     }
                 } else {
+                    QCC_LogError(status, ("AttachSession failed (reply=%d)", replyCode));
                     if (status == ER_OK) {
                         status = ER_BUS_REPLY_IS_ERROR_MESSAGE;
                     }
-                    replyCode = ALLJOYN_JOINSESSION_REPLY_FAILED;
-                    QCC_LogError(status, ("AttachSession failed"));
+                    if (replyCode == ALLJOYN_JOINSESSION_REPLY_SUCCESS) {
+                        replyCode = ALLJOYN_JOINSESSION_REPLY_FAILED;
+                    }
                 }
             }
-            if (b2bEp) {
+            if (b2bEp->IsValid()) {
                 b2bEp->DecrementRef();
             }
         }
@@ -1447,27 +1513,28 @@ qcc::ThreadReturn STDCALL AllJoynObj::JoinSessionThread::RunAttach()
     replyArgs[1].Set("u", id);
     SetSessionOpts(optsOut, replyArgs[2]);
 
-    /* On success, ensure that reply goes over the new b2b connection. Otherwise a race condition
+    /*
+     * On success, ensure that reply goes over the new b2b connection. Otherwise a race condition
      * related to shutting down endpoints that are to become raw will occur.
      */
-    srcB2BEp = srcB2B ? static_cast<RemoteEndpoint*>(ajObj.router.FindEndpoint(srcB2BStr)) : NULL;
-    if (srcB2BEp) {
-        srcB2BEp->IncrementPushCount();
-    }
-    ajObj.ReleaseLocks();
-    if (srcB2BEp) {
+    /* Obtain the srcB2BEp */
+    BusEndpoint tempEp = ajObj.router.FindEndpoint(srcB2BStr);
+    srcB2BEp = RemoteEndpoint::cast(tempEp);
+    if (srcB2BEp->IsValid()) {
+        ajObj.ReleaseLocks();
         status = msg->ReplyMsg(msg, replyArgs, ArraySize(replyArgs));
         if (status == ER_OK) {
             status = srcB2BEp->PushMessage(msg);
         }
     } else {
+        ajObj.ReleaseLocks();
         status = ajObj.MethodReply(msg, replyArgs, ArraySize(replyArgs));
     }
-    if (srcB2BEp) {
-        srcB2BEp->DecrementPushCount();
+    /* Send SessionJoined to creator */
+    if (sendSessionJoined) {
+        ajObj.SendSessionJoined(sme.sessionPort, sme.id, srcStr.c_str(), sme.endpointName.c_str());
     }
     ajObj.AcquireLocks();
-    srcB2BEp  = !srcB2BStr.empty() ? static_cast<RemoteEndpoint*>(ajObj.router.FindEndpoint(srcB2BStr)) : NULL;
 
     /* Log error if reply could not be sent */
     if (ER_OK != status) {
@@ -1475,47 +1542,54 @@ qcc::ThreadReturn STDCALL AllJoynObj::JoinSessionThread::RunAttach()
     }
 
     /* Special handling for successful raw session creation. (Must occur after reply is sent) */
-    if (srcB2BEp && (optsOut.traffic != SessionOpts::TRAFFIC_MESSAGES)) {
-        if (b2bEpName.empty()) {
+    if (srcB2BEp->IsValid() && (optsOut.traffic != SessionOpts::TRAFFIC_MESSAGES)) {
+        if (!b2bEp->IsValid()) {
             if (!creatorName.empty()) {
                 /* Destination for raw session. Shutdown endpoint and preserve the fd for future call to GetSessionFd */
                 SessionMapEntry* smEntry = ajObj.SessionMapFind(creatorName, id);
                 if (smEntry) {
-                    if (smEntry->streamingEp) {
-                        status = ajObj.ShutdownEndpoint(*smEntry->streamingEp, smEntry->fd);
-                        if (status != ER_OK) {
-                            QCC_LogError(status, ("Failed to shutdown raw endpoint"));
+                    if (smEntry->streamingEp->IsValid()) {
+                        ajObj.ReleaseLocks();
+                        status = ajObj.ShutdownEndpoint(smEntry->streamingEp, smEntry->fd);
+
+                        ajObj.AcquireLocks();
+                        smEntry = ajObj.SessionMapFind(creatorName, id);
+                        if (smEntry) {
+                            if (status != ER_OK) {
+                                QCC_LogError(status, ("Failed to shutdown raw endpoint"));
+                            }
+                            smEntry->streamingEp->Invalidate();
+                            smEntry->isRawReady = true;
                         }
-                        smEntry->streamingEp = NULL;
                     }
-                } else {
+                }
+                if (!smEntry) {
                     QCC_LogError(ER_FAIL, ("Failed to find SessionMapEntry \"%s\",%08x", creatorName.c_str(), id));
                 }
             }
         } else {
             /* Indirect raw route (middle-man). Create a pump to copy raw data between endpoints */
-            BusEndpoint* ep = ajObj.router.FindEndpoint(b2bEpName);
-            RemoteEndpoint* b2bEp = ep ? static_cast<RemoteEndpoint*>(ep) : NULL;
-            if (b2bEp) {
-                QStatus tStatus;
-                SocketFd srcB2bFd, b2bFd;
-                status = ajObj.ShutdownEndpoint(*srcB2BEp, srcB2bFd);
-                tStatus = ajObj.ShutdownEndpoint(*b2bEp, b2bFd);
-                status = (status == ER_OK) ? tStatus : status;
-                if (status == ER_OK) {
-                    SocketStream* ss1 = new SocketStream(srcB2bFd);
-                    SocketStream* ss2 = new SocketStream(b2bFd);
-                    size_t chunkSize = 4096;
-                    String threadNameStr = id;
-                    threadNameStr.append("-pump");
-                    const char* threadName = threadNameStr.c_str();
-                    bool isManaged = true;
-                    ManagedObj<StreamPump> pump(ss1, ss2, chunkSize, threadName, isManaged);
-                    status = pump->Start();
-                }
-                if (status != ER_OK) {
-                    QCC_LogError(status, ("Raw relay creation failed"));
-                }
+            QStatus tStatus;
+            SocketFd srcB2bFd, b2bFd;
+            ajObj.ReleaseLocks();
+            status = ajObj.ShutdownEndpoint(srcB2BEp, srcB2bFd);
+            tStatus = ajObj.ShutdownEndpoint(b2bEp, b2bFd);
+
+            ajObj.AcquireLocks();
+            status = (status == ER_OK) ? tStatus : status;
+            if (status == ER_OK) {
+                SocketStream* ss1 = new SocketStream(srcB2bFd);
+                SocketStream* ss2 = new SocketStream(b2bFd);
+                size_t chunkSize = 4096;
+                String threadNameStr = id;
+                threadNameStr.append("-pump");
+                const char* threadName = threadNameStr.c_str();
+                bool isManaged = true;
+                ManagedObj<StreamPump> pump(ss1, ss2, chunkSize, threadName, isManaged);
+                status = pump->Start();
+            }
+            if (status != ER_OK) {
+                QCC_LogError(status, ("Raw relay creation failed"));
             }
         }
     }
@@ -1546,15 +1620,24 @@ qcc::ThreadReturn STDCALL AllJoynObj::JoinSessionThread::RunAttach()
     return 0;
 }
 
+void AllJoynObj::SetAdvNameAlias(const String& guid, const TransportMask mask, const String& advName)
+{
+    QCC_DbgTrace(("AllJoynObj::SetAdvNameAlias(%s, 0x%x, %s)", guid.c_str(), mask, advName.c_str()));
+
+    AcquireLocks();
+    advAliasMap.insert(pair<String, pair<String, TransportMask> >(guid, pair<String, TransportMask>(advName, mask)));
+    ReleaseLocks();
+}
+
 void AllJoynObj::RemoveSessionRefs(const char* epName, SessionId id)
 {
     QCC_DbgTrace(("AllJoynObj::RemoveSessionRefs(%s, %u)", epName, id));
 
     AcquireLocks();
 
-    BusEndpoint* endpoint = router.FindEndpoint(epName);
+    BusEndpoint endpoint = router.FindEndpoint(epName);
 
-    if (!endpoint) {
+    if (!endpoint->IsValid()) {
         ReleaseLocks();
         return;
     }
@@ -1622,21 +1705,21 @@ void AllJoynObj::RemoveSessionRefs(const String& vepName, const String& b2bEpNam
 {
     QCC_DbgTrace(("AllJoynObj::RemoveSessionRefs(%s, %s)",  vepName.c_str(), b2bEpName.c_str()));
 
-    AcquireLocks();
-    const VirtualEndpoint* vep = static_cast<const VirtualEndpoint*>(router.FindEndpoint(vepName));
-    const RemoteEndpoint* b2bEp = static_cast<const RemoteEndpoint*>(router.FindEndpoint(b2bEpName));
+    VirtualEndpoint vep;
+    RemoteEndpoint b2bEp;
 
-    if (!vep) {
+    AcquireLocks();
+
+    if (!router.FindEndpoint(vepName, vep)) {
         QCC_LogError(ER_FAIL, ("Virtual endpoint %s disappeared during RemoveSessionRefs", vepName.c_str()));
         ReleaseLocks();
         return;
     }
-    if (!b2bEp) {
+    if (!router.FindEndpoint(b2bEpName, b2bEp)) {
         QCC_LogError(ER_FAIL, ("B2B endpoint %s disappeared during RemoveSessionRefs", b2bEpName.c_str()));
         ReleaseLocks();
         return;
     }
-
 
     vector<pair<String, SessionId> > changedSessionMembers;
     SessionMapType::iterator it = sessionMap.begin();
@@ -1654,7 +1737,7 @@ void AllJoynObj::RemoveSessionRefs(const String& vepName, const String& b2bEpNam
                 /* Key matches can be removed from sessionMap */
                 sessionMap.erase(it++);
             } else {
-                if (vep == router.FindEndpoint(it->second.sessionHost)) {
+                if (BusEndpoint::cast(vep) == router.FindEndpoint(it->second.sessionHost)) {
                     /* If the session's sessionHost is vep, then clear it out of the session */
                     it->second.sessionHost.clear();
                     if (it->second.opts.isMultipoint) {
@@ -1754,7 +1837,7 @@ QStatus AllJoynObj::SendAttachSession(SessionPort sessionPort,
                                       const char* src,
                                       const char* sessionHost,
                                       const char* dest,
-                                      const char* remoteB2BName,
+                                      RemoteEndpoint& b2bEp,
                                       const char* remoteControllerName,
                                       SessionId outgoingSessionId,
                                       const char* busAddr,
@@ -1771,23 +1854,11 @@ QStatus AllJoynObj::SendAttachSession(SessionPort sessionPort,
     attachArgs[1].Set("s", src);
     attachArgs[2].Set("s", sessionHost);
     attachArgs[3].Set("s", dest);
-    attachArgs[4].Set("s", remoteB2BName);
+    attachArgs[4].Set("s", b2bEp->GetUniqueName().c_str());
     attachArgs[5].Set("s", busAddr);
     SetSessionOpts(optsIn, attachArgs[6]);
     ProxyBusObject controllerObj(bus, remoteControllerName, org::alljoyn::Daemon::ObjectPath, outgoingSessionId);
     controllerObj.AddInterface(*daemonIface);
-
-    /* Get a stable reference to the b2bEp */
-    AcquireLocks();
-    BusEndpoint* ep = router.FindEndpoint(remoteB2BName);
-    RemoteEndpoint* b2bEp = (ep && ep->GetEndpointType() == BusEndpoint::ENDPOINT_TYPE_BUS2BUS) ?  static_cast<RemoteEndpoint*>(ep) : NULL;
-    if (b2bEp) {
-        b2bEp->IncrementPushCount();
-    } else {
-        status = ER_BUS_NO_ENDPOINT;
-        QCC_LogError(status, ("Cannot find B2BEp for %s", remoteB2BName));
-    }
-    ReleaseLocks();
 
     /* If the new session is raw, then arm the endpoint's RX thread to stop after reading one more message */
     if ((status == ER_OK) && (optsIn.traffic != SessionOpts::TRAFFIC_MESSAGES)) {
@@ -1815,11 +1886,6 @@ QStatus AllJoynObj::SendAttachSession(SessionPort sessionPort,
                                           30000);
     }
 
-    /* Free the stable reference */
-    if (b2bEp) {
-        b2bEp->DecrementPushCount();
-    }
-
     if (status != ER_OK) {
         replyCode = ALLJOYN_JOINSESSION_REPLY_FAILED;
         QCC_LogError(status, ("SendAttachSession failed"));
@@ -1842,23 +1908,24 @@ QStatus AllJoynObj::SendAttachSession(SessionPort sessionPort,
     return status;
 }
 
-QStatus AllJoynObj::SendJoinSession(SessionPort sessionPort,
-                                    SessionId sessionId,
-                                    const char* joinerName,
-                                    const char* creatorName)
+QStatus AllJoynObj::SendSessionJoined(SessionPort sessionPort,
+                                      SessionId sessionId,
+                                      const char* joinerName,
+                                      const char* creatorName)
 {
     MsgArg args[3];
     args[0].Set("q", sessionPort);
     args[1].Set("u", sessionId);
     args[2].Set("s", joinerName);
 
-    QCC_DbgPrintf(("Calling JoinSession(%u, %u, %s) to %s",
+    QCC_DbgPrintf(("SendSessionJoined(%u, %u, %s) to %s",
                    args[0].v_uint16,
                    args[1].v_uint32,
                    args[2].v_string.str,
                    creatorName));
 
-    QStatus status = Signal(creatorName, sessionId, *mpSessionJoinedSignal, args, ArraySize(args));
+    AllJoynPeerObj* peerObj = bus.GetInternal().GetLocalEndpoint()->GetPeerObj();
+    QStatus status = peerObj->Signal(creatorName, sessionId, *mpSessionJoinedSignal, args, ArraySize(args));
     if (status != ER_OK) {
         QCC_LogError(status, ("Failed to send SessionJoined to %s", creatorName));
     }
@@ -1950,8 +2017,8 @@ QStatus AllJoynObj::SendGetSessionInfo(const char* creatorName,
     sendArgs[1].Set("q", sessionPort);
     SetSessionOpts(opts, sendArgs[2]);
 
-    BusEndpoint* creatorEp = router.FindEndpoint(creatorName);
-    if (creatorEp) {
+    BusEndpoint creatorEp = router.FindEndpoint(creatorName);
+    if (creatorEp->IsValid()) {
         String controllerName = creatorEp->GetControllerUniqueName();
         ProxyBusObject rObj(bus, controllerName.c_str(), org::alljoyn::Daemon::ObjectPath, 0);
         const InterfaceDescription* intf = bus.GetInterface(org::alljoyn::Daemon::InterfaceName);
@@ -1985,7 +2052,7 @@ QStatus AllJoynObj::SendGetSessionInfo(const char* creatorName,
 
 QStatus AllJoynObj::ShutdownEndpoint(RemoteEndpoint& b2bEp, SocketFd& sockFd)
 {
-    SocketStream& ss = static_cast<SocketStream&>(b2bEp.GetStream());
+    SocketStream& ss = static_cast<SocketStream&>(b2bEp->GetStream());
     /* Grab the file descriptor for the B2B endpoint and close the endpoint */
     ss.DetachSocketFd();
     SocketFd epSockFd = ss.GetSocketFd();
@@ -1994,9 +2061,9 @@ QStatus AllJoynObj::ShutdownEndpoint(RemoteEndpoint& b2bEp, SocketFd& sockFd)
     }
     QStatus status = SocketDup(epSockFd, sockFd);
     if (status == ER_OK) {
-        status = b2bEp.StopAfterTxEmpty();
+        status = b2bEp->StopAfterTxEmpty();
         if (status == ER_OK) {
-            status = b2bEp.Join();
+            status = b2bEp->Join();
             if (status != ER_OK) {
                 QCC_LogError(status, ("Failed to join RemoteEndpoint used for streaming"));
                 sockFd = -1;
@@ -2053,15 +2120,15 @@ void AllJoynObj::GetSessionFd(const InterfaceDescription::Member* member, Messag
     SessionMapEntry* smEntry = SessionMapFind(msg->GetSender(), id);
     if (smEntry && (smEntry->opts.traffic != SessionOpts::TRAFFIC_MESSAGES)) {
         uint64_t ts = GetTimestamp64();
-        while (smEntry && ((sockFd = smEntry->fd) == -1) && ((ts + 5000LL) > GetTimestamp64())) {
+        while (smEntry && !smEntry->isRawReady && ((ts + 5000LL) > GetTimestamp64())) {
             ReleaseLocks();
             qcc::Sleep(5);
             AcquireLocks();
             smEntry = SessionMapFind(msg->GetSender(), id);
         }
         /* sessionMap entry removal was delayed waiting for sockFd to become available. Delete it now. */
-        if (sockFd != -1) {
-            assert(smEntry);
+        if (smEntry) {
+            sockFd = smEntry->fd;
             SessionMapErase(*smEntry);
         }
     }
@@ -2135,19 +2202,18 @@ void AllJoynObj::SetLinkTimeout(const InterfaceDescription::Member* member, Mess
             vector<String> memberNames = entry.memberNames;
             memberNames.push_back(entry.sessionHost);
             for (size_t i = 0; i < memberNames.size(); ++i) {
-                BusEndpoint* memberEp = router.FindEndpoint(memberNames[i]);
-                if (memberEp && (memberEp->GetEndpointType() == BusEndpoint::ENDPOINT_TYPE_VIRTUAL)) {
-                    VirtualEndpoint* vMemberEp = static_cast<VirtualEndpoint*>(memberEp);
-                    RemoteEndpoint* b2bEp = vMemberEp->GetBusToBusEndpoint(id);
-                    if (b2bEp) {
+                BusEndpoint memberEp = router.FindEndpoint(memberNames[i]);
+                if (memberEp->IsValid() && (memberEp->GetEndpointType() == ENDPOINT_TYPE_VIRTUAL)) {
+                    VirtualEndpoint vMemberEp = VirtualEndpoint::cast(memberEp);
+                    RemoteEndpoint b2bEp = vMemberEp->GetBusToBusEndpoint(id);
+                    if (b2bEp->IsValid()) {
                         uint32_t tTimeout = reqLinkTimeout;
                         QStatus tStatus = b2bEp->SetLinkTimeout(tTimeout);
                         status = (status == ER_OK) ? tStatus : status;
                         actLinkTimeout = ((tTimeout == 0) || (actLinkTimeout == 0)) ? 0 : max(actLinkTimeout, tTimeout);
                         foundEp = true;
                     }
-                } else if (memberEp && ((memberEp->GetEndpointType() == BusEndpoint::ENDPOINT_TYPE_REMOTE) ||
-                                        (memberEp->GetEndpointType() == BusEndpoint::ENDPOINT_TYPE_NULL))) {
+                } else if ((memberEp->GetEndpointType() == ENDPOINT_TYPE_REMOTE) || (memberEp->GetEndpointType() == ENDPOINT_TYPE_NULL)) {
                     /*
                      * This is a locally connected client. These clients do not have per-session connecions
                      * therefore we silently allow this as if we had granted the user's request
@@ -2195,7 +2261,7 @@ void AllJoynObj::AliasUnixUser(const InterfaceDescription::Member* member, Messa
     uint32_t aliasUID = args[0].v_uint32;
     uint32_t origUID = 0;
     qcc::String sender = msg->GetSender();
-    BusEndpoint* srcEp = router.FindEndpoint(sender);
+    BusEndpoint srcEp = router.FindEndpoint(sender);
     replyCode = PermissionMgr::AddAliasUnixUser(srcEp, sender, origUID, aliasUID);
 
     /* Send response */
@@ -2203,6 +2269,64 @@ void AllJoynObj::AliasUnixUser(const InterfaceDescription::Member* member, Messa
     replyArg.Set("u", replyCode);
     MethodReply(msg, &replyArg, 1);
     QCC_DbgPrintf(("AllJoynObj::AliasUnixUser(%d) returned %d", aliasUID, replyCode));
+}
+
+void AllJoynObj::OnAppSuspend(const InterfaceDescription::Member* member, Message& msg)
+{
+    uint32_t replyCode = ALLJOYN_ONAPPSUSPEND_REPLY_SUCCESS;
+    qcc::String sender = msg->GetSender();
+    BusEndpoint srcEp = router.FindEndpoint(sender);
+    if (srcEp->IsValid()) {
+        // Only allow NullEndpoint to make this call
+        if (srcEp->GetEndpointType() == ENDPOINT_TYPE_NULL) {
+            if (ER_OK != IpNameService::Instance().OnProcSuspend()) {
+                replyCode = ALLJOYN_ONAPPSUSPEND_REPLY_FAILED;
+            }
+        } else {
+            QCC_DbgPrintf(("OnAppSuspend() is only supported for bundled daemon"));
+            replyCode = ALLJOYN_ONAPPSUSPEND_REPLY_NO_SUPPORT;
+        }
+    } else {
+        QCC_LogError(ER_BUS_NO_ENDPOINT, ("AllJoynObj::OnAppSuspend() sender endpoint is invalid"));
+        replyCode = ALLJOYN_ONAPPSUSPEND_REPLY_FAILED;
+    }
+
+    /* Reply to request */
+    MsgArg replyArg;
+    replyArg.Set("u", replyCode);
+    QStatus status = MethodReply(msg, &replyArg, 1);
+    if (ER_OK != status) {
+        QCC_LogError(status, ("AllJoynObj::OnAppSuspend() failed to send reply message"));
+    }
+}
+
+void AllJoynObj::OnAppResume(const InterfaceDescription::Member* member, Message& msg)
+{
+    uint32_t replyCode = ALLJOYN_ONAPPRESUME_REPLY_SUCCESS;
+    qcc::String sender = msg->GetSender();
+    BusEndpoint srcEp = router.FindEndpoint(sender);
+    if (srcEp->IsValid()) {
+        // Only allow NullEndpoint to make this call
+        if (srcEp->GetEndpointType() == ENDPOINT_TYPE_NULL) {
+            if (ER_OK != IpNameService::Instance().OnProcResume()) {
+                replyCode = ALLJOYN_ONAPPRESUME_REPLY_FAILED;
+            }
+        } else {
+            QCC_DbgPrintf(("OnAppResume() is only supported for bundled daemon"));
+            replyCode = ALLJOYN_ONAPPRESUME_REPLY_NO_SUPPORT;
+        }
+    } else {
+        QCC_LogError(ER_BUS_NO_ENDPOINT, ("AllJoynObj::OnAppResume() sender endpoint is invalid"));
+        replyCode = ALLJOYN_ONAPPRESUME_REPLY_FAILED;
+    }
+
+    /* Reply to request */
+    MsgArg replyArg;
+    replyArg.Set("u", replyCode);
+    QStatus status = MethodReply(msg, &replyArg, 1);
+    if (ER_OK != status) {
+        QCC_LogError(status, ("AllJoynObj::OnAppResume() failed to send reply message"));
+    }
 }
 
 void AllJoynObj::AdvertiseName(const InterfaceDescription::Member* member, Message& msg)
@@ -2213,64 +2337,95 @@ void AllJoynObj::AdvertiseName(const InterfaceDescription::Member* member, Messa
     MsgArg replyArg;
     const char* advertiseName;
     TransportMask transports = 0;
+    bool quietly = false;
 
     /* Get AdvertiseName args */
     msg->GetArgs(numArgs, args);
     QStatus status = MsgArg::Get(args, numArgs, "sq", &advertiseName, &transports);
     QCC_DbgTrace(("AllJoynObj::AdvertiseName(%s, %x)", (status == ER_OK) ? advertiseName : "", transports));
 
-    /* Get the sender name */
-    qcc::String sender = msg->GetSender();
-
-    if (status == ER_OK) {
-        BusEndpoint* srcEp = router.FindEndpoint(sender);
-        status = TransportPermission::FilterTransports(srcEp, sender, transports, "AdvertiseName");
+    if (ER_OK != status) {
+        QCC_LogError(status, ("Fail to parse msg parameters"));
+        replyCode = ALLJOYN_FINDADVERTISEDNAME_REPLY_FAILED;
     }
 
-    /* Check to see if the advertise name is valid and well formed */
-    if (IsLegalBusName(advertiseName)) {
+    /* Get the sender name */
+    qcc::String sender = msg->GetSender();
+    BusEndpoint srcEp = router.FindEndpoint(sender);
 
-        /* Check to see if advertiseName is already being advertised */
-        AcquireLocks();
-        String advertiseNameStr = advertiseName;
-        multimap<qcc::String, pair<TransportMask, qcc::String> >::iterator it = advertiseMap.find(advertiseNameStr);
+    if (ALLJOYN_ADVERTISENAME_REPLY_SUCCESS == replyCode) {
+        if (PermissionMgr::GetDaemonBusCallPolicy(srcEp) == PermissionMgr::STDBUSCALL_SHOULD_REJECT) {
+            QCC_DbgPrintf(("The sender endpoint is not allowed to call AdvertiseName()"));
+            replyCode = ALLJOYN_ADVERTISENAME_REPLY_FAILED;
+        } else if (PermissionMgr::GetDaemonBusCallPolicy(srcEp) == PermissionMgr::STDBUSCALL_ALLOW_ACCESS_SERVICE_LOCAL) {
+            transports &= TRANSPORT_LOCAL;
+            QCC_DbgPrintf(("The sender endpoint is only allowed to use local transport"));
+        }
+    }
 
-        while ((it != advertiseMap.end()) && (it->first == advertiseNameStr)) {
-            if (it->second.second == sender) {
-                if ((it->second.first & transports) != 0) {
-                    replyCode = ALLJOYN_ADVERTISENAME_REPLY_ALREADY_ADVERTISING;
-                }
-                break;
-            }
-            ++it;
+    if (ALLJOYN_ADVERTISENAME_REPLY_SUCCESS == replyCode) {
+        status = TransportPermission::FilterTransports(srcEp, sender, transports, "AdvertiseName");
+        if (ER_OK != status) {
+            QCC_LogError(status, ("Filter transports failed"));
+        }
+    }
+
+    if (ALLJOYN_ADVERTISENAME_REPLY_SUCCESS == replyCode) {
+        qcc::String adNameStr = advertiseName;
+        // If this is a quiet advertisement, the name has a prefix of "quiet@".
+        size_t pos = adNameStr.find_first_of('@');
+        if (pos != qcc::String::npos && (0 == adNameStr.compare(0, pos, "quiet"))) {
+            quietly = true;
+            advertiseName += (pos + 1);
         }
 
-        if (ALLJOYN_ADVERTISENAME_REPLY_SUCCESS == replyCode) {
-            /* Add to advertise map */
-            if (it == advertiseMap.end()) {
-                advertiseMap.insert(pair<qcc::String, pair<TransportMask, qcc::String> >(advertiseNameStr, pair<TransportMask, String>(transports, sender)));
-            } else {
-                it->second.first |= transports;
-            }
+        /* Check to see if the advertise name is valid and well formed */
+        if (IsLegalBusName(advertiseName)) {
 
-            /* Advertise on transports specified */
-            TransportList& transList = bus.GetInternal().GetTransportList();
-            status = ER_BUS_BAD_SESSION_OPTS;
-            for (size_t i = 0; i < transList.GetNumTransports(); ++i) {
-                Transport* trans = transList.GetTransport(i);
-                if (trans && trans->IsBusToBus() && (trans->GetTransportMask() & transports)) {
-                    status = trans->EnableAdvertisement(advertiseNameStr);
-                    if ((status != ER_OK) && (status != ER_NOT_IMPLEMENTED)) {
-                        QCC_LogError(status, ("EnableAdvertisment failed for transport %s - mask=0x%x", trans->GetTransportName(), transports));
+            /* Check to see if advertiseName is already being advertised */
+            AcquireLocks();
+            String advertiseNameStr = advertiseName;
+            multimap<qcc::String, pair<TransportMask, qcc::String> >::iterator it = advertiseMap.lower_bound(advertiseNameStr);
+
+            bool foundEntry = false;
+            while ((it != advertiseMap.end()) && (it->first == advertiseNameStr)) {
+                if (it->second.second == sender) {
+                    if ((it->second.first & transports) != 0) {
+                        replyCode = ALLJOYN_ADVERTISENAME_REPLY_ALREADY_ADVERTISING;
                     }
-                } else if (!trans) {
-                    QCC_LogError(ER_BUS_TRANSPORT_NOT_AVAILABLE, ("NULL transport pointer found in transportList"));
+                    foundEntry = true;
+                    break;
+                }
+                ++it;
+            }
+
+            if (ALLJOYN_ADVERTISENAME_REPLY_SUCCESS == replyCode) {
+                /* Add to advertise map */
+                if (!foundEntry) {
+                    advertiseMap.insert(pair<qcc::String, pair<TransportMask, qcc::String> >(advertiseNameStr, pair<TransportMask, String>(transports, sender)));
+                } else {
+                    it->second.first |= transports;
+                }
+
+                /* Advertise on transports specified */
+                TransportList& transList = bus.GetInternal().GetTransportList();
+                status = ER_BUS_BAD_SESSION_OPTS;
+                for (size_t i = 0; i < transList.GetNumTransports(); ++i) {
+                    Transport* trans = transList.GetTransport(i);
+                    if (trans && trans->IsBusToBus() && (trans->GetTransportMask() & transports)) {
+                        status = trans->EnableAdvertisement(advertiseNameStr, quietly);
+                        if ((status != ER_OK) && (status != ER_NOT_IMPLEMENTED)) {
+                            QCC_LogError(status, ("EnableAdvertisment failed for transport %s - mask=0x%x", trans->GetTransportName(), transports));
+                        }
+                    } else if (!trans) {
+                        QCC_LogError(ER_BUS_TRANSPORT_NOT_AVAILABLE, ("NULL transport pointer found in transportList"));
+                    }
                 }
             }
+            ReleaseLocks();
+        } else {
+            replyCode = ALLJOYN_ADVERTISENAME_REPLY_FAILED;
         }
-        ReleaseLocks();
-    } else {
-        replyCode = ALLJOYN_ADVERTISENAME_REPLY_FAILED;
     }
 
     /* Reply to request */
@@ -2308,6 +2463,13 @@ void AllJoynObj::CancelAdvertiseName(const InterfaceDescription::Member* member,
         return;
     }
 
+    // Strip off name prefix "quiet@" if exists
+    qcc::String adNameStr = advertiseName;
+    size_t pos = adNameStr.find_first_of('@');
+    if (pos != qcc::String::npos && (0 == adNameStr.compare(0, pos, "quiet"))) {
+        advertiseName += (pos + 1);
+    }
+
     QCC_DbgTrace(("AllJoynObj::CancelAdvertiseName(%s, 0x%x)", advertiseName, transports));
 
     /* Cancel advertisement */
@@ -2319,12 +2481,6 @@ void AllJoynObj::CancelAdvertiseName(const InterfaceDescription::Member* member,
     MsgArg replyArg("u", replyCode);
     status = MethodReply(msg, &replyArg, 1);
 
-    /* Remove advertisement from local nameMap so local discoverers are notified of advertisement going away */
-    if ((replyCode == ALLJOYN_ADVERTISENAME_REPLY_SUCCESS) && (transports & TRANSPORT_LOCAL)) {
-        vector<String> names;
-        names.push_back(advNameStr);
-        FoundNames("local:", bus.GetGlobalGUIDString(), TRANSPORT_LOCAL, &names, 0);
-    }
 
     /* Log error if reply could not be sent */
     if (ER_OK != status) {
@@ -2343,132 +2499,157 @@ QStatus AllJoynObj::ProcCancelAdvertise(const qcc::String& sender, const qcc::St
 
     /* Check to see if this advertised name exists and delete it */
     bool foundAdvert = false;
-    bool advertHasRefs = false;
+    TransportMask refMask = 0;
+    TransportMask cancelMask = 0;
+    TransportMask origMask = 0;
 
     AcquireLocks();
     multimap<qcc::String, pair<TransportMask, qcc::String> >::iterator it = advertiseMap.find(advertiseName);
     while ((it != advertiseMap.end()) && (it->first == advertiseName)) {
         if (it->second.second == sender) {
             foundAdvert = true;
+            origMask = it->second.first;
             it->second.first &= ~transports;
             if (it->second.first == 0) {
                 advertiseMap.erase(it++);
-            } else {
-                ++it;
+                continue;
             }
-        } else {
-            advertHasRefs = true;
-            ++it;
         }
+        refMask |= it->second.first;
+        ++it;
     }
-    ReleaseLocks();
+
+    cancelMask = transports & ~refMask;
+    if (foundAdvert) {
+        cancelMask &= origMask;
+    }
 
     /* Cancel transport advertisement if no other refs exist */
-    if (foundAdvert && !advertHasRefs) {
+    if (foundAdvert && cancelMask) {
         TransportList& transList = bus.GetInternal().GetTransportList();
         for (size_t i = 0; i < transList.GetNumTransports(); ++i) {
             Transport* trans = transList.GetTransport(i);
-            if (trans && (trans->GetTransportMask() & transports)) {
+            if (trans && (trans->GetTransportMask() & cancelMask)) {
                 trans->DisableAdvertisement(advertiseName, advertiseMap.empty());
             } else if (!trans) {
                 QCC_LogError(ER_BUS_TRANSPORT_NOT_AVAILABLE, ("NULL transport pointer found in transportList"));
             }
         }
 
-        if (discoverMap.empty() && advertiseMap.empty()) {
-            std::multimap<qcc::String, NameMapEntry>::iterator nmit = nameMap.begin();
-            while (nmit != nameMap.end()) {
-                if ((*nmit).second.transport & (TRANSPORT_WLAN | TRANSPORT_WWAN | TRANSPORT_LAN)) {
-                    nameMap.erase(nmit++);
-                } else {
-                    ++nmit;
-                }
-            }
-        }
-
     } else if (!foundAdvert) {
         status = ER_FAIL;
     }
-    return status;
-}
-
-void AllJoynObj::GetAdvertisedNames(std::vector<qcc::String>& names)
-{
-    AcquireLocks();
-    multimap<qcc::String, pair<TransportMask, qcc::String> >::const_iterator it(advertiseMap.begin());
-    while (it != advertiseMap.end()) {
-        const qcc::String& name(it->first);
-        QCC_DbgPrintf(("AllJoynObj::GetAdvertisedNames - Name[%u] = %s", names.size(), name.c_str()));
-        names.push_back(name);
-        // skip to next name
-        it = advertiseMap.upper_bound(name);
-    }
     ReleaseLocks();
+
+    /* Remove advertisement from local nameMap so local discoverers are notified of advertisement going away */
+    if ((status == ER_OK) && (transports & TRANSPORT_LOCAL)) {
+        vector<String> names;
+        names.push_back(advertiseName);
+        FoundNames("local:", bus.GetGlobalGUIDString(), TRANSPORT_LOCAL, &names, 0);
+    }
+
+    return status;
 }
 
 void AllJoynObj::FindAdvertisedName(const InterfaceDescription::Member* member, Message& msg)
 {
-    uint32_t replyCode;
+    ProcFindAdvertisedName(msg, true);
+}
+
+void AllJoynObj::FindAdvertisedNameByTransport(const InterfaceDescription::Member* member, Message& msg)
+{
+    ProcFindAdvertisedName(msg, false);
+}
+
+void AllJoynObj::ProcFindAdvertisedName(Message& msg, bool isAnyTrans)
+{
+    uint32_t replyCode = ALLJOYN_FINDADVERTISEDNAME_REPLY_SUCCESS;
     size_t numArgs;
     const MsgArg* args;
-    TransportMask transForbidden = 0;
+    const char* nprefix;
+    QStatus status = ER_OK;
+    TransportMask transports = 0;
+    TransportMask enableMask = 0;
+    TransportMask origMask = 0;
+
     /* Get the name prefix */
     msg->GetArgs(numArgs, args);
-    assert((numArgs == 1) && (args[0].typeId == ALLJOYN_STRING));
-    String namePrefix = args[0].v_string.str;
-
-    QCC_DbgTrace(("AllJoynObj::FindAdvertisedName(%s)", namePrefix.c_str()));
-
-    /* Check to see if this endpoint is already discovering this prefix */
-    qcc::String sender = msg->GetSender();
-    replyCode = ALLJOYN_FINDADVERTISEDNAME_REPLY_SUCCESS;
-    AcquireLocks();
-    BusEndpoint* srcEp = router.FindEndpoint(sender);
-    uint32_t uid = srcEp ? srcEp->GetUserId() : -1;
-    multimap<qcc::String, qcc::String>::const_iterator it = discoverMap.find(namePrefix);
-    while ((it != discoverMap.end()) && (it->first == namePrefix)) {
-        if (it->second == sender) {
-            replyCode = ALLJOYN_FINDADVERTISEDNAME_REPLY_ALREADY_DISCOVERING;
-            break;
-        }
-        ++it;
+    if (isAnyTrans) {
+        status = MsgArg::Get(args, numArgs, "s", &nprefix);
+        transports = TRANSPORT_ANY;
+    } else {
+        status = MsgArg::Get(args, numArgs, "sq", &nprefix, &transports);
     }
+
+    QCC_DbgTrace(("AllJoynObj::FindAdvertisedNameProc(%s)", nprefix));
+    if (ER_OK != status) {
+        QCC_LogError(status, ("Fail to parse msg parameters"));
+        replyCode = ALLJOYN_FINDADVERTISEDNAME_REPLY_FAILED;
+    }
+
+    qcc::String namePrefix = nprefix;
+    qcc::String sender = msg->GetSender();
+
+    AcquireLocks();
+    BusEndpoint srcEp = router.FindEndpoint(sender);
+
     if (ALLJOYN_FINDADVERTISEDNAME_REPLY_SUCCESS == replyCode) {
-        /* Notify transports if this is a new prefix */
-        bool notifyTransports = (discoverMap.find(namePrefix) == discoverMap.end());
+        if (PermissionMgr::GetDaemonBusCallPolicy(srcEp) == PermissionMgr::STDBUSCALL_SHOULD_REJECT) {
+            QCC_DbgPrintf(("The sender endpoint is not allowed to call FindAdvertisedName()"));
+            replyCode = ER_ALLJOYN_FINDADVERTISEDNAME_REPLY_FAILED;
+        } else if (PermissionMgr::GetDaemonBusCallPolicy(srcEp) == PermissionMgr::STDBUSCALL_ALLOW_ACCESS_SERVICE_LOCAL) {
+            QCC_DbgPrintf(("The sender endpoint is only allowed to use local transport."));
+            transports &= TRANSPORT_LOCAL;
+        }
+    }
 
-        /* Add to discover map */
-        discoverMap.insert(pair<String, String>(namePrefix, sender));
+    if (ALLJOYN_FINDADVERTISEDNAME_REPLY_SUCCESS == replyCode) {
+        status = TransportPermission::FilterTransports(srcEp, sender, transports, "AllJoynObj::FindAdvertisedName");
+    }
 
-        /* Add entry to denote that the sender is not allowed to discover the service over the forbidden transports*/
-        if (transForbidden) {
-            transForbidMap.insert(pair<qcc::String, pair<TransportMask, qcc::String> >(namePrefix, pair<TransportMask, String>(transForbidden, sender)));
+    if (ALLJOYN_FINDADVERTISEDNAME_REPLY_SUCCESS == replyCode) {
+        /* Check to see if this endpoint is already discovering this prefix */
+        bool foundEntry = false;
+        multimap<qcc::String, pair<TransportMask, qcc::String> >::iterator it = discoverMap.lower_bound(namePrefix);
+        while ((it != discoverMap.end()) && (it->first == namePrefix)) {
+            /* This is the transportMask of the transports that this name was being discovered prior to this FindAdvertisedName call. */
+            origMask |= it->second.first;
+            if (it->second.second == sender) {
+                if ((it->second.first & transports) != 0) {
+                    replyCode = ALLJOYN_FINDADVERTISEDNAME_REPLY_ALREADY_DISCOVERING;
+                } else {
+                    it->second.first = it->second.first | transports;
+                }
+                foundEntry = true;
+            }
+            ++it;
         }
 
+        if (!foundEntry) {
+            discoverMap.insert(std::make_pair(namePrefix, std::make_pair(transports, sender)));
+        }
+    }
+    /* Find out the transports on which discovery needs to be enabled for this name.
+     * i.e. The ones that are set in the requested transport mask and not set in the origMask.
+     */
+    enableMask = transports & ~origMask;
+    if (ALLJOYN_FINDADVERTISEDNAME_REPLY_SUCCESS == replyCode) {
         /* Find name on all remote transports */
-        ReleaseLocks();
-        if (notifyTransports) {
-            TransportList& transList = bus.GetInternal().GetTransportList();
-            TransportPermission::GetForbiddenTransports(uid, transList, transForbidden, "AllJoynObj::FindAdvertisedName");
-            for (size_t i = 0; i < transList.GetNumTransports(); ++i) {
-                Transport* trans = transList.GetTransport(i);
-                if (trans && (uid != static_cast<uint32_t>(-1))) {
-                    if (transForbidden & trans->GetTransportMask()) {
-                        continue;
-                    }
-                    trans->EnableDiscovery(namePrefix.c_str());
-                } else {
-                    QCC_LogError(ER_BUS_TRANSPORT_NOT_AVAILABLE, ("NULL transport pointer found in transportList"));
-                }
+        TransportList& transList = bus.GetInternal().GetTransportList();
+        for (size_t i = 0; i < transList.GetNumTransports(); ++i) {
+            Transport* trans = transList.GetTransport(i);
+            if (trans && (trans->GetTransportMask() & enableMask)) {
+                trans->EnableDiscovery(namePrefix.c_str());
+            } else if (!trans) {
+                QCC_LogError(ER_BUS_TRANSPORT_NOT_AVAILABLE, ("NULL transport pointer found in transportList"));
             }
         }
-    } else {
-        ReleaseLocks();
     }
+    ReleaseLocks();
 
     /* Reply to request */
     MsgArg replyArg("u", replyCode);
-    QStatus status = MethodReply(msg, &replyArg, 1);
+    status = MethodReply(msg, &replyArg, 1);
     QCC_DbgPrintf(("AllJoynObj::FindAdvertisedName(%s) returned %d (status=%s)", namePrefix.c_str(), replyCode, QCC_StatusText(status)));
 
     /* Log error if reply could not be sent */
@@ -2482,10 +2663,7 @@ void AllJoynObj::FindAdvertisedName(const InterfaceDescription::Member* member, 
         multimap<String, NameMapEntry>::iterator it = nameMap.lower_bound(namePrefix);
         set<pair<String, TransportMask> > sentSet;
         while ((it != nameMap.end()) && (0 == strncmp(it->first.c_str(), namePrefix.c_str(), namePrefix.size()))) {
-            /* If this transport is forbidden to use, then skip the advertised name */
-            if ((it->second.transport & transForbidden) != 0) {
-                QCC_DbgPrintf(("AllJoynObj::FindAdvertisedName(%s): forbid to send existing advertised name %s over transport %d to %s due to lack of permission",
-                               namePrefix.c_str(), it->first.c_str(), it->second.transport, sender.c_str()));
+            if ((it->second.transport & transports) == 0) {
                 ++it;
                 continue;
             }
@@ -2511,22 +2689,44 @@ void AllJoynObj::FindAdvertisedName(const InterfaceDescription::Member* member, 
 
 void AllJoynObj::CancelFindAdvertisedName(const InterfaceDescription::Member* member, Message& msg)
 {
+    HandleCancelFindAdvertisedName(msg, true);
+}
+
+void AllJoynObj::CancelFindAdvertisedNameByTransport(const InterfaceDescription::Member* member, Message& msg)
+{
+    HandleCancelFindAdvertisedName(msg, false);
+}
+
+void AllJoynObj::HandleCancelFindAdvertisedName(Message& msg, bool isAnyTrans)
+{
     size_t numArgs;
     const MsgArg* args;
-
+    TransportMask transports;
+    const char* namePrefix;
+    QStatus status = ER_OK;
+    uint32_t replyCode = ALLJOYN_CANCELFINDADVERTISEDNAME_REPLY_SUCCESS;
     /* Get the name prefix to be removed from discovery */
     msg->GetArgs(numArgs, args);
-    assert((numArgs == 1) && (args[0].typeId == ALLJOYN_STRING));
+    if (isAnyTrans) {
+        status = MsgArg::Get(args, numArgs, "s", &namePrefix);
+        transports = TRANSPORT_ANY;
+    } else {
+        status = MsgArg::Get(args, numArgs, "sq", &namePrefix, &transports);
+    }
 
     /* Cancel advertisement */
-    QCC_DbgPrintf(("Calling ProcCancelFindName from CancelFindAdvertisedName [%s]", Thread::GetThread()->GetName()));
-    QStatus status = ProcCancelFindName(msg->GetSender(), args[0].v_string.str);
-    uint32_t replyCode = (ER_OK == status) ? ALLJOYN_CANCELFINDADVERTISEDNAME_REPLY_SUCCESS : ALLJOYN_CANCELFINDADVERTISEDNAME_REPLY_FAILED;
-
+    QCC_DbgPrintf(("Calling ProcCancelFindName from HandleCancelFindAdvertisedName [%s]", Thread::GetThread()->GetName()));
+    if (ER_OK == status) {
+        status = ProcCancelFindName(msg->GetSender(), args[0].v_string.str, transports);
+        replyCode = (ER_OK == status) ? ALLJOYN_CANCELFINDADVERTISEDNAME_REPLY_SUCCESS : ALLJOYN_CANCELFINDADVERTISEDNAME_REPLY_FAILED;
+    } else {
+        QCC_LogError(status, ("HandleCancelFindAdvertisedName() parse message arguments error"));
+        replyCode = ALLJOYN_CANCELFINDADVERTISEDNAME_REPLY_FAILED;
+    }
     /* Reply to request */
     MsgArg replyArg("u", replyCode);
     status = MethodReply(msg, &replyArg, 1);
-    // QCC_DbgPrintf(("AllJoynObj::CancelDiscover(%s) returned %d (status=%s)", args[0].v_string.str, replyCode, QCC_StatusText(status)));
+    QCC_DbgPrintf(("AllJoynObj::CancelDiscover(%s) returned %d (status=%s)", args[0].v_string.str, replyCode, QCC_StatusText(status)));
 
     /* Log error if reply could not be sent */
     if (ER_OK != status) {
@@ -2534,59 +2734,44 @@ void AllJoynObj::CancelFindAdvertisedName(const InterfaceDescription::Member* me
     }
 }
 
-QStatus AllJoynObj::ProcCancelFindName(const qcc::String& sender, const qcc::String& namePrefix)
+QStatus AllJoynObj::ProcCancelFindName(const qcc::String& sender, const qcc::String& namePrefix, TransportMask transports)
 {
-    QCC_DbgTrace(("AllJoynObj::ProcCancelFindName(sender = %s, namePrefix = %s)", sender.c_str(), namePrefix.c_str()));
+    QCC_DbgTrace(("AllJoynObj::ProcCancelFindName(sender = %s, namePrefix = %s, transports = %d)", sender.c_str(), namePrefix.c_str(), transports));
     QStatus status = ER_OK;
-
-    /* Check to see if this prefix exists and delete it */
-    bool foundNamePrefix = false;
     AcquireLocks();
-    multimap<qcc::String, qcc::String>::iterator it = discoverMap.lower_bound(namePrefix);
+    bool foundFinder = false;
+    TransportMask refMask = 0;
+    TransportMask origMask = 0;
+    TransportMask cancelMask = 0;
+    multimap<qcc::String, pair<TransportMask, qcc::String> >::iterator it = discoverMap.lower_bound(namePrefix);
     while ((it != discoverMap.end()) && (it->first == namePrefix)) {
-        if (it->second == sender) {
-            discoverMap.erase(it);
-            foundNamePrefix = true;
-            break;
+        if (it->second.second == sender) {
+            foundFinder = true;
+            origMask = it->second.first;
+            it->second.first &= ~transports;
+            if (it->second.first == 0) {
+                discoverMap.erase(it++);
+                continue;
+            }
         }
+        refMask |= it->second.first;
         ++it;
     }
 
-    /* Check and delete the transport restriction info on this sender and prefix*/
-    multimap<String, std::pair<TransportMask, String> >::iterator forbidIt = transForbidMap.lower_bound(namePrefix);
-    while ((forbidIt != transForbidMap.end()) && (forbidIt->first == namePrefix)) {
-        if (forbidIt->second.second == sender) {
-            transForbidMap.erase(forbidIt);
-            break;
-        }
-        ++forbidIt;
+    cancelMask = transports & ~refMask;
+    if (foundFinder) {
+        cancelMask &= origMask;
     }
-
-    /* Disable discovery if we removed the last discoverMap entry with a given prefix */
-    bool isLastEntry = (discoverMap.find(namePrefix) == discoverMap.end());
-    if (foundNamePrefix && isLastEntry) {
+    /* Disable discovery if certain transports are no longer referenced for the name prefix */
+    if (foundFinder && cancelMask) {
         TransportList& transList = bus.GetInternal().GetTransportList();
         for (size_t i = 0; i < transList.GetNumTransports(); ++i) {
             Transport* trans =  transList.GetTransport(i);
-            if (trans) {
+            if (trans && (trans->GetTransportMask() & cancelMask)) {
                 trans->DisableDiscovery(namePrefix.c_str());
-            } else {
-                QCC_LogError(ER_BUS_TRANSPORT_NOT_AVAILABLE, ("NULL transport pointer found in transportList"));
             }
         }
-
-        if (discoverMap.empty() && advertiseMap.empty()) {
-            std::multimap<qcc::String, NameMapEntry>::iterator nmit = nameMap.begin();
-            while (nmit != nameMap.end()) {
-                if ((*nmit).second.transport & (TRANSPORT_WLAN | TRANSPORT_WWAN | TRANSPORT_LAN)) {
-                    nameMap.erase(nmit++);
-                } else {
-                    ++nmit;
-                }
-            }
-        }
-
-    } else if (!foundNamePrefix) {
+    } else if (!foundFinder) {
         status = ER_FAIL;
     }
     ReleaseLocks();
@@ -2595,13 +2780,13 @@ QStatus AllJoynObj::ProcCancelFindName(const qcc::String& sender, const qcc::Str
 
 QStatus AllJoynObj::AddBusToBusEndpoint(RemoteEndpoint& endpoint)
 {
-    QCC_DbgTrace(("AllJoynObj::AddBusToBusEndpoint(%s)", endpoint.GetUniqueName().c_str()));
+    QCC_DbgTrace(("AllJoynObj::AddBusToBusEndpoint(%s)", endpoint->GetUniqueName().c_str()));
 
-    const qcc::String& shortGuidStr = endpoint.GetRemoteGUID().ToShortString();
+    const qcc::String& shortGuidStr = endpoint->GetRemoteGUID().ToShortString();
 
     /* Add b2b endpoint */
     AcquireLocks();
-    b2bEndpoints[endpoint.GetUniqueName()] = &endpoint;
+    b2bEndpoints[endpoint->GetUniqueName()] = endpoint;
     ReleaseLocks();
 
     /* Create a virtual endpoint for talking to the remote bus control object */
@@ -2609,7 +2794,7 @@ QStatus AllJoynObj::AddBusToBusEndpoint(RemoteEndpoint& endpoint)
     String remoteControllerName(":", 1, 16);
     remoteControllerName.append(shortGuidStr);
     remoteControllerName.append(".1");
-    AddVirtualEndpoint(remoteControllerName, endpoint);
+    AddVirtualEndpoint(remoteControllerName, endpoint->GetUniqueName());
 
     /* Exchange existing bus names if connected to another daemon */
     return ExchangeNames(endpoint);
@@ -2617,24 +2802,22 @@ QStatus AllJoynObj::AddBusToBusEndpoint(RemoteEndpoint& endpoint)
 
 void AllJoynObj::RemoveBusToBusEndpoint(RemoteEndpoint& endpoint)
 {
-    QCC_DbgTrace(("AllJoynObj::RemoveBusToBusEndpoint(%s)", endpoint.GetUniqueName().c_str()));
+    QCC_DbgTrace(("AllJoynObj::RemoveBusToBusEndpoint(%s)", endpoint->GetUniqueName().c_str()));
 
     /* Be careful to lock the name table before locking the virtual endpoints since both locks are needed
      * and doing it in the opposite order invites deadlock
      */
     AcquireLocks();
-    String b2bEpName = endpoint.GetUniqueName();
+    String b2bEpName = endpoint->GetUniqueName();
 
-    /* Get session ids affected by loss of this B2B endpoint */
-    set<SessionId> idSet;
-    map<qcc::String, VirtualEndpoint*>::iterator it = virtualEndpoints.begin();
-    while (it != virtualEndpoints.end()) {
-        it->second->GetSessionIdsForB2B(endpoint, idSet);
-        ++it;
-    }
+    /* Remove the B2B endpoint before removing virtual endpoints to ensure
+     * that another thread does not try to re-add the B2B endpoint to a
+     * virtual endpoint while this function is in progress.
+     */
+    b2bEndpoints.erase(endpoint->GetUniqueName());
 
     /* Remove any virtual endpoints associated with a removed bus-to-bus endpoint */
-    it = virtualEndpoints.begin();
+    map<qcc::String, VirtualEndpoint>::iterator it = virtualEndpoints.begin();
     while (it != virtualEndpoints.end()) {
         /* Clean sessionMap and report lost sessions */
 
@@ -2648,7 +2831,9 @@ void AllJoynObj::RemoveBusToBusEndpoint(RemoteEndpoint& endpoint)
         AcquireLocks();
         it = virtualEndpoints.find(vepName);
         if (it == virtualEndpoints.end()) {
-            break;
+            /* If the virtual endpoint was lost, continue to the next virtual endpoint */
+            it = virtualEndpoints.upper_bound(vepName);
+            continue;
         }
 
         /* Remove endpoint (b2b) reference from this vep */
@@ -2656,10 +2841,10 @@ void AllJoynObj::RemoveBusToBusEndpoint(RemoteEndpoint& endpoint)
             String exitingEpName = it->second->GetUniqueName();
 
             /* Let directly connected daemons know that this virtual endpoint is gone. */
-            map<qcc::StringMapKey, RemoteEndpoint*>::iterator it2 = b2bEndpoints.begin();
-            const qcc::GUID128& otherSideGuid = endpoint.GetRemoteGUID();
+            map<qcc::StringMapKey, RemoteEndpoint>::iterator it2 = b2bEndpoints.begin();
+            const qcc::GUID128& otherSideGuid = endpoint->GetRemoteGUID();
             while ((it2 != b2bEndpoints.end()) && (it != virtualEndpoints.end())) {
-                if ((it2->second != &endpoint) && (it2->second->GetRemoteGUID() != otherSideGuid)) {
+                if ((it2->second != endpoint) && (it2->second->GetRemoteGUID() != otherSideGuid)) {
                     Message sigMsg(bus);
                     MsgArg args[3];
                     args[0].Set("s", exitingEpName.c_str());
@@ -2679,20 +2864,18 @@ void AllJoynObj::RemoveBusToBusEndpoint(RemoteEndpoint& endpoint)
                     if (ER_OK == status) {
                         String key = it->first;
                         String key2 = it2->first.c_str();
-                        RemoteEndpoint*ep = it2->second;
-                        ep->IncrementPushCount();
+                        RemoteEndpoint ep = it2->second;
                         ReleaseLocks();
                         status = ep->PushMessage(sigMsg);
                         if (ER_OK != status) {
                             QCC_LogError(status, ("Failed to send NameChanged to %s", ep->GetUniqueName().c_str()));
                         }
-                        ep->DecrementPushCount();
                         AcquireLocks();
                         it2 = b2bEndpoints.lower_bound(key2);
                         if ((it2 != b2bEndpoints.end()) && (it2->first == key2)) {
                             ++it2;
                         }
-                        it = virtualEndpoints.lower_bound(key);
+                        it = virtualEndpoints.find(key);
                     } else {
                         ++it2;;
                     }
@@ -2703,7 +2886,11 @@ void AllJoynObj::RemoveBusToBusEndpoint(RemoteEndpoint& endpoint)
 
             /* Remove virtual endpoint with no more b2b eps */
             if (it != virtualEndpoints.end()) {
-                RemoveVirtualEndpoint(*(it++->second));
+                String vepName = it->first;
+                ReleaseLocks();
+                RemoveVirtualEndpoint(vepName);
+                AcquireLocks();
+                it = virtualEndpoints.upper_bound(vepName);
             }
 
         } else {
@@ -2711,14 +2898,12 @@ void AllJoynObj::RemoveBusToBusEndpoint(RemoteEndpoint& endpoint)
         }
     }
 
-    /* Remove the B2B endpoint itself */
-    b2bEndpoints.erase(endpoint.GetUniqueName());
     ReleaseLocks();
 }
 
 QStatus AllJoynObj::ExchangeNames(RemoteEndpoint& endpoint)
 {
-    QCC_DbgTrace(("AllJoynObj::ExchangeNames(endpoint = %s)", endpoint.GetUniqueName().c_str()));
+    QCC_DbgTrace(("AllJoynObj::ExchangeNames(endpoint = %s)", endpoint->GetUniqueName().c_str()));
 
     vector<pair<qcc::String, vector<qcc::String> > > names;
     QStatus status;
@@ -2734,18 +2919,14 @@ QStatus AllJoynObj::ExchangeNames(RemoteEndpoint& endpoint)
 
     /* Send all endpoint info except for endpoints related to destination */
     while (it != names.end()) {
-        BusEndpoint* ep = router.FindEndpoint(it->first);
-        VirtualEndpoint* vep = (ep && (ep->GetEndpointType() == BusEndpoint::ENDPOINT_TYPE_VIRTUAL)) ? static_cast<VirtualEndpoint*>(ep) : NULL;
-        if (ep && (!vep || vep->CanRouteWithout(endpoint.GetRemoteGUID()))) {
+        BusEndpoint ep = router.FindEndpoint(it->first);
+        if ((ep->IsValid() && ((ep->GetEndpointType() != ENDPOINT_TYPE_VIRTUAL) || VirtualEndpoint::cast(ep)->CanRouteWithout(endpoint->GetRemoteGUID())))) {
             MsgArg* aliasNames = new MsgArg[it->second.size()];
             vector<qcc::String>::const_iterator ait = it->second.begin();
             size_t numAliases = 0;
             while (ait != it->second.end()) {
                 /* Send exportable endpoints */
-                // if ((ait->size() > guidLen) && (0 == ait->compare(ait->size() - guidLen, guidLen, guidStr))) {
-                if (true) {
-                    aliasNames[numAliases++].Set("s", ait->c_str());
-                }
+                aliasNames[numAliases++].Set("s", ait->c_str());
                 ++ait;
             }
             if (0 < numAliases) {
@@ -2776,10 +2957,8 @@ QStatus AllJoynObj::ExchangeNames(RemoteEndpoint& endpoint)
                                         0,
                                         0);
         if (ER_OK == status) {
-            endpoint.IncrementPushCount();
             ReleaseLocks();
-            status = endpoint.PushMessage(exchangeMsg);
-            endpoint.DecrementPushCount();
+            status = endpoint->PushMessage(exchangeMsg);
             AcquireLocks();
         }
     }
@@ -2812,13 +2991,14 @@ void AllJoynObj::ExchangeNamesSignalHandler(const InterfaceDescription::Member* 
      * and doing it in the opposite order invites deadlock
      */
     AcquireLocks();
-    map<qcc::StringMapKey, RemoteEndpoint*>::iterator bit = b2bEndpoints.find(msg->GetRcvEndpointName());
+    map<qcc::StringMapKey, RemoteEndpoint>::iterator bit = b2bEndpoints.find(msg->GetRcvEndpointName());
     const size_t numItems = args[0].v_array.GetNumElements();
     if (bit != b2bEndpoints.end()) {
         qcc::GUID128 otherGuid = bit->second->GetRemoteGUID();
-        bit = b2bEndpoints.begin();;
+        bit = b2bEndpoints.begin();
         while (bit != b2bEndpoints.end()) {
             if (bit->second->GetRemoteGUID() == otherGuid) {
+                StringMapKey key = bit->first;
                 for (size_t i = 0; i < numItems; ++i) {
                     assert(items[i].typeId == ALLJOYN_STRUCT);
                     qcc::String uniqueName = items[i].v_struct.members[0].v_string.str;
@@ -2830,8 +3010,21 @@ void AllJoynObj::ExchangeNamesSignalHandler(const InterfaceDescription::Member* 
                         continue;
                     }
 
+                    /* Add a virtual endpoint */
                     bool madeChange;
-                    VirtualEndpoint& vep = AddVirtualEndpoint(uniqueName, *(bit->second), &madeChange);
+                    String b2bName = bit->second->GetUniqueName();
+                    ReleaseLocks();
+                    AddVirtualEndpoint(uniqueName, b2bName, &madeChange);
+
+                    /* Relock and reacquire */
+                    AcquireLocks();
+                    BusEndpoint tempEp = router.FindEndpoint(uniqueName);
+                    VirtualEndpoint vep = VirtualEndpoint::cast(tempEp);
+                    bit = b2bEndpoints.find(key);
+                    if (bit == b2bEndpoints.end()) {
+                        QCC_DbgPrintf(("b2bEp %s disappeared during ExchangeNamesSignalHandler", key.c_str()));
+                        break;
+                    }
 
                     if (madeChange) {
                         madeChanges = true;
@@ -2842,14 +3035,30 @@ void AllJoynObj::ExchangeNamesSignalHandler(const InterfaceDescription::Member* 
                     const size_t numAliases = items[i].v_struct.members[1].v_array.GetNumElements();
                     for (size_t j = 0; j < numAliases; ++j) {
                         assert(ALLJOYN_STRING == aliasItems[j].typeId);
-                        bool madeChange = router.SetVirtualAlias(aliasItems[j].v_string.str, &vep, vep);
-                        if (madeChange) {
-                            madeChanges = true;
+                        if (vep->IsValid()) {
+                            ReleaseLocks();
+                            bool madeChange = router.SetVirtualAlias(aliasItems[j].v_string.str, &vep, vep);
+                            AcquireLocks();
+                            bit = b2bEndpoints.find(key);
+                            if (bit == b2bEndpoints.end()) {
+                                QCC_DbgPrintf(("b2bEp %s disappeared during ExchangeNamesSignalHandler", key.c_str()));
+                                break;
+                            }
+                            if (madeChange) {
+                                madeChanges = true;
+                            }
                         }
                     }
+                    if (bit == b2bEndpoints.end()) {
+                        QCC_DbgPrintf(("b2bEp %s disappeared during ExchangeNamesSignalHandler", key.c_str()));
+                        break;
+                    }
+
                 }
+                bit = b2bEndpoints.upper_bound(key);
+            } else {
+                ++bit;
             }
-            ++bit;
         }
     } else {
         QCC_LogError(ER_BUS_NO_ENDPOINT, ("Cannot find b2b endpoint %s", msg->GetRcvEndpointName()));
@@ -2861,20 +3070,18 @@ void AllJoynObj::ExchangeNamesSignalHandler(const InterfaceDescription::Member* 
      */
     if (madeChanges) {
         AcquireLocks();
-        map<qcc::StringMapKey, RemoteEndpoint*>::const_iterator bit = b2bEndpoints.find(msg->GetRcvEndpointName());
-        map<qcc::StringMapKey, RemoteEndpoint*>::iterator it = b2bEndpoints.begin();
+        map<qcc::StringMapKey, RemoteEndpoint>::const_iterator bit = b2bEndpoints.find(msg->GetRcvEndpointName());
+        map<qcc::StringMapKey, RemoteEndpoint>::iterator it = b2bEndpoints.begin();
         while (it != b2bEndpoints.end()) {
             if ((bit == b2bEndpoints.end()) || (bit->second->GetRemoteGUID() != it->second->GetRemoteGUID())) {
                 QCC_DbgPrintf(("Propagating ExchangeName signal to %s", it->second->GetUniqueName().c_str()));
                 StringMapKey key = it->first;
-                RemoteEndpoint*ep = it->second;
-                ep->IncrementPushCount();
+                RemoteEndpoint ep = it->second;
                 ReleaseLocks();
                 QStatus status = ep->PushMessage(msg);
                 if (ER_OK != status) {
                     QCC_LogError(status, ("Failed to forward ExchangeNames to %s", ep->GetUniqueName().c_str()));
                 }
-                ep->DecrementPushCount();
                 AcquireLocks();
                 bit = b2bEndpoints.find(msg->GetRcvEndpointName());
                 it = b2bEndpoints.lower_bound(key);
@@ -2915,55 +3122,71 @@ void AllJoynObj::NameChangedSignalHandler(const InterfaceDescription::Member* me
 
     if (alias[0] == ':') {
         AcquireLocks();
-        map<qcc::StringMapKey, RemoteEndpoint*>::iterator bit = b2bEndpoints.find(msg->GetRcvEndpointName());
+        map<qcc::StringMapKey, RemoteEndpoint>::iterator bit = b2bEndpoints.find(msg->GetRcvEndpointName());
         if (bit != b2bEndpoints.end()) {
             /* Change affects a remote unique name (i.e. a VirtualEndpoint) */
             if (newOwner.empty()) {
-                VirtualEndpoint* vep = FindVirtualEndpoint(oldOwner.c_str());
-                if (vep) {
-                    madeChanges = vep->CanUseRoute(*(bit->second));
-                    if (vep->RemoveBusToBusEndpoint(*(bit->second))) {
-                        RemoveVirtualEndpoint(*vep);
+                VirtualEndpoint vep = FindVirtualEndpoint(oldOwner.c_str());
+                if (vep->IsValid()) {
+                    madeChanges = vep->CanUseRoute(bit->second);
+                    if (vep->RemoveBusToBusEndpoint(bit->second)) {
+                        String vepName = vep->GetUniqueName();
+                        ReleaseLocks();
+                        RemoveVirtualEndpoint(vepName);
+                    } else {
+                        ReleaseLocks();
                     }
+                } else {
+                    ReleaseLocks();
                 }
             } else {
                 /* Add a new virtual endpoint */
                 if (bit != b2bEndpoints.end()) {
-                    AddVirtualEndpoint(alias, *(bit->second), &madeChanges);
+                    String b2bEpName = bit->second->GetUniqueName();
+                    ReleaseLocks();
+                    AddVirtualEndpoint(alias, b2bEpName, &madeChanges);
+                } else {
+                    ReleaseLocks();
                 }
             }
         } else {
+            ReleaseLocks();
             QCC_LogError(ER_BUS_NO_ENDPOINT, ("Cannot find bus-to-bus endpoint %s", msg->GetRcvEndpointName()));
         }
-        ReleaseLocks();
     } else {
+        AcquireLocks();
         /* Change affects a well-known name (name table only) */
-        VirtualEndpoint* remoteController = FindVirtualEndpoint(msg->GetSender());
-        if (remoteController) {
-            VirtualEndpoint* newOwnerEp = newOwner.empty() ? NULL : FindVirtualEndpoint(newOwner.c_str());
-            madeChanges = router.SetVirtualAlias(alias, newOwnerEp, *remoteController);
+        VirtualEndpoint remoteController = FindVirtualEndpoint(msg->GetSender());
+        if (remoteController->IsValid()) {
+            ReleaseLocks();
+            if (newOwner.empty()) {
+                madeChanges = router.SetVirtualAlias(alias, NULL, remoteController);
+            } else {
+                VirtualEndpoint newOwnerEp = FindVirtualEndpoint(newOwner.c_str());
+                madeChanges = router.SetVirtualAlias(alias, &newOwnerEp, remoteController);
+            }
+            AcquireLocks();
         } else {
             QCC_LogError(ER_BUS_NO_ENDPOINT, ("Cannot find virtual endpoint %s", msg->GetSender()));
         }
+        ReleaseLocks();
     }
 
     if (madeChanges) {
         /* Forward message to all directly connected controllers except the one that sent us this NameChanged */
         AcquireLocks();
-        map<qcc::StringMapKey, RemoteEndpoint*>::const_iterator bit = b2bEndpoints.find(msg->GetRcvEndpointName());
-        map<qcc::StringMapKey, RemoteEndpoint*>::iterator it = b2bEndpoints.begin();
+        map<qcc::StringMapKey, RemoteEndpoint>::const_iterator bit = b2bEndpoints.find(msg->GetRcvEndpointName());
+        map<qcc::StringMapKey, RemoteEndpoint>::iterator it = b2bEndpoints.begin();
         while (it != b2bEndpoints.end()) {
             if ((bit == b2bEndpoints.end()) || (bit->second->GetRemoteGUID() != it->second->GetRemoteGUID())) {
                 QCC_DbgPrintf(("Propagating NameChanged signal to %s", it->second->GetUniqueName().c_str()));
                 String key = it->first.c_str();
-                RemoteEndpoint*ep = it->second;
-                ep->IncrementPushCount();
+                RemoteEndpoint ep = it->second;
                 ReleaseLocks();
                 QStatus status = ep->PushMessage(msg);
                 if (ER_OK != status) {
                     QCC_LogError(status, ("Failed to forward NameChanged to %s", ep->GetUniqueName().c_str()));
                 }
-                ep->DecrementPushCount();
                 AcquireLocks();
                 bit = b2bEndpoints.find(msg->GetRcvEndpointName());
                 it = b2bEndpoints.lower_bound(key);
@@ -2978,62 +3201,66 @@ void AllJoynObj::NameChangedSignalHandler(const InterfaceDescription::Member* me
     }
 }
 
-VirtualEndpoint& AllJoynObj::AddVirtualEndpoint(const qcc::String& uniqueName, RemoteEndpoint& busToBusEndpoint, bool* wasAdded)
+void AllJoynObj::AddVirtualEndpoint(const qcc::String& uniqueName, const String& b2bEpName, bool* wasAdded)
 {
-    QCC_DbgTrace(("AllJoynObj::AddVirtualEndpoint(name=%s, b2b=%s)", uniqueName.c_str(), busToBusEndpoint.GetUniqueName().c_str()));
+    QCC_DbgTrace(("AllJoynObj::AddVirtualEndpoint(name=%s, b2b=%s)", uniqueName.c_str(), b2bEpName.c_str()));
 
     bool added = false;
-    VirtualEndpoint* vep = NULL;
 
     AcquireLocks();
-    map<qcc::String, VirtualEndpoint*>::iterator it = virtualEndpoints.find(uniqueName);
-    if (it == virtualEndpoints.end()) {
-        /* Add new virtual endpoint */
-        pair<map<qcc::String, VirtualEndpoint*>::iterator, bool> ret =
+    BusEndpoint tempEp = router.FindEndpoint(b2bEpName);
+    RemoteEndpoint busToBusEndpoint = RemoteEndpoint::cast(tempEp);
+    if (busToBusEndpoint->IsValid()) {
+        VirtualEndpoint vep;
+        map<qcc::String, VirtualEndpoint>::iterator it = virtualEndpoints.find(uniqueName);
+        if (it == virtualEndpoints.end()) {
+            vep = VirtualEndpoint(uniqueName, busToBusEndpoint);
+            /* Add new virtual endpoint */
+            virtualEndpoints.insert(pair<qcc::String, VirtualEndpoint>(uniqueName, vep));
+            added = true;
+            /* Register the endpoint with the router */
+            ReleaseLocks();
+            BusEndpoint busEndpoint = BusEndpoint::cast(vep);
+            router.RegisterEndpoint(busEndpoint);
 
-            virtualEndpoints.insert(pair<qcc::String, VirtualEndpoint*>(uniqueName,
-                                                                        new VirtualEndpoint(uniqueName.c_str(), busToBusEndpoint)));
-        vep = ret.first->second;
-        added = true;
-
-        /* Register the endpoint with the router */
-        router.RegisterEndpoint(*vep, false);
+        } else {
+            /* Add the busToBus endpoint to the existing virtual endpoint */
+            vep = it->second;
+            added = vep->AddBusToBusEndpoint(busToBusEndpoint);
+            ReleaseLocks();
+        }
     } else {
-        /* Add the busToBus endpoint to the existing virtual endpoint */
-        vep = it->second;
-        added = vep->AddBusToBusEndpoint(busToBusEndpoint);
+        ReleaseLocks();
     }
-    ReleaseLocks();
-
-
     if (wasAdded) {
         *wasAdded = added;
     }
-
-    return *vep;
 }
 
-void AllJoynObj::RemoveVirtualEndpoint(VirtualEndpoint& vep)
+void AllJoynObj::RemoveVirtualEndpoint(const String& vepName)
 {
-    QCC_DbgTrace(("RemoveVirtualEndpoint: %s", vep.GetUniqueName().c_str()));
+    QCC_DbgTrace(("RemoveVirtualEndpoint: %s", vepName.c_str()));
 
     /* Remove virtual endpoint along with any aliases that exist for this uniqueName */
-    /* Be careful to lock the name table before locking the virtual endpoints since both locks are needed
-     * and doing it in the opposite order invites deadlock
-     */
+    router.RemoveVirtualAliases(vepName);
+    router.UnregisterEndpoint(vepName, ENDPOINT_TYPE_VIRTUAL);
     AcquireLocks();
-    router.RemoveVirtualAliases(vep);
-    router.UnregisterEndpoint(vep);
-    virtualEndpoints.erase(vep.GetUniqueName());
-    ReleaseLocks();
-    delete &vep;
+    map<qcc::String, VirtualEndpoint>::iterator it = virtualEndpoints.find(vepName);
+    if (it != virtualEndpoints.end()) {
+        VirtualEndpoint vep = it->second;
+        virtualEndpoints.erase(it);
+        vep->Invalidate();
+        ReleaseLocks();
+    } else {
+        ReleaseLocks();
+    }
 }
 
-VirtualEndpoint* AllJoynObj::FindVirtualEndpoint(const qcc::String& uniqueName)
+VirtualEndpoint AllJoynObj::FindVirtualEndpoint(const qcc::String& uniqueName)
 {
-    VirtualEndpoint* ret = NULL;
+    VirtualEndpoint ret;
     AcquireLocks();
-    map<qcc::String, VirtualEndpoint*>::iterator it = virtualEndpoints.find(uniqueName);
+    map<qcc::String, VirtualEndpoint>::iterator it = virtualEndpoints.find(uniqueName);
     if (it != virtualEndpoints.end()) {
         ret = it->second;
     }
@@ -3147,7 +3374,7 @@ void AllJoynObj::NameOwnerChanged(const qcc::String& alias, const qcc::String* o
 
         /* Send NameChanged to all directly connected controllers */
         AcquireLocks();
-        map<qcc::StringMapKey, RemoteEndpoint*>::iterator it = b2bEndpoints.begin();
+        map<qcc::StringMapKey, RemoteEndpoint>::iterator it = b2bEndpoints.begin();
         while (it != b2bEndpoints.end()) {
             Message sigMsg(bus);
             MsgArg args[3];
@@ -3167,11 +3394,9 @@ void AllJoynObj::NameOwnerChanged(const qcc::String& alias, const qcc::String* o
                                        0);
             if (ER_OK == status) {
                 StringMapKey key = it->first;
-                RemoteEndpoint*ep = it->second;
-                ep->IncrementPushCount();
+                RemoteEndpoint ep = it->second;
                 ReleaseLocks();
                 status = ep->PushMessage(sigMsg);
-                ep->DecrementPushCount();
                 AcquireLocks();
                 it = b2bEndpoints.lower_bound(key);
                 if ((it != b2bEndpoints.end()) && (it->first == key)) {
@@ -3182,20 +3407,6 @@ void AllJoynObj::NameOwnerChanged(const qcc::String& alias, const qcc::String* o
             }
             if (ER_OK != status) {
                 QCC_LogError(status, ("Failed to send NameChanged"));
-            }
-        }
-
-        /* If a local well-known name dropped, then remove any nameMap entry */
-        if ((NULL == newOwner) && (alias[0] != ':')) {
-            multimap<String, NameMapEntry>::const_iterator it = nameMap.lower_bound(alias);
-            while ((it != nameMap.end()) && (it->first == alias)) {
-                if (it->second.transport & TRANSPORT_LOCAL) {
-                    vector<String> names;
-                    names.push_back(alias);
-                    FoundNames("local:", it->second.guid, TRANSPORT_LOCAL, &names, 0);
-                    break;
-                }
-                ++it;
             }
         }
         ReleaseLocks();
@@ -3243,17 +3454,19 @@ void AllJoynObj::NameOwnerChanged(const qcc::String& alias, const qcc::String* o
             }
 
             /* Remove endpoint refs from discover map */
-            it = discoverMap.begin();
-            while (it != discoverMap.end()) {
-                if (it->second == *oldOwner) {
-                    last = it++->first;
+            multimap<String, pair<TransportMask, String> >::const_iterator dit = discoverMap.begin();
+            while (dit != discoverMap.end()) {
+                if (dit->second.second == *oldOwner) {
+                    last = dit->first;
+                    TransportMask mask = dit->second.first;
+                    ++dit;
                     QCC_DbgPrintf(("Calling ProcCancelFindName from NameOwnerChanged [%s]", Thread::GetThread()->GetName()));
-                    QStatus status = ProcCancelFindName(*oldOwner, last);
+                    QStatus status = ProcCancelFindName(*oldOwner, last, mask);
                     if (ER_OK != status) {
                         QCC_LogError(status, ("Failed to cancel discover for name \"%s\"", last.c_str()));
                     }
                 } else {
-                    ++it;
+                    ++dit;
                 }
             }
             ReleaseLocks();
@@ -3324,7 +3537,7 @@ void AllJoynObj::FoundNames(const qcc::String& busAddr,
                                                                                                          transport,
                                                                                                          (ttl == numeric_limits<uint8_t>::max()) ? numeric_limits<uint64_t>::max() : (1000LL * ttl),
                                                                                                          this)));
-                    // Don't schedule an alarm which will never expire or multiple timers for the same set
+                    /* Don't schedule an alarm which will never expire or multiple timers for the same set */
                     if (notimers && (ttl != numeric_limits<uint8_t>::max())) {
                         NameMapEntry& nme = it->second;
                         QStatus status = timer.AddAlarm(nme.alarm);
@@ -3336,24 +3549,11 @@ void AllJoynObj::FoundNames(const qcc::String& busAddr,
                     }
                     /* Send FoundAdvertisedName to anyone who is discovering *nit */
                     if (0 < discoverMap.size()) {
-                        multimap<String, String>::const_iterator dit = discoverMap.begin();
+                        multimap<String, pair<TransportMask, String> >::const_iterator dit = discoverMap.begin();
                         while ((dit != discoverMap.end()) && (dit->first.compare(*nit) <= 0)) {
                             if (nit->compare(0, dit->first.size(), dit->first) == 0) {
-                                /* Check whether the discoverer is allowed to use the transport over which the advertised name if found*/
-                                bool forbidden = false;
-                                multimap<String, std::pair<TransportMask, String> >::const_iterator forbidIt = transForbidMap.lower_bound((*nit)[0]);
-                                while ((forbidIt != transForbidMap.end()) && (forbidIt->first.compare(*nit) <= 0)) {
-                                    if (nit->compare(0, forbidIt->first.size(), forbidIt->first) == 0 &&
-                                        forbidIt->second.second.compare(dit->second) == 0 &&
-                                        (forbidIt->second.first & transport) != 0) {
-                                        forbidden = true;
-                                        QCC_DbgPrintf(("FoundNames: Forbid to send advertised name %s over transport %d to %s due to lack of permission", (*nit).c_str(), transport, forbidIt->second.second.c_str()));
-                                        break;
-                                    }
-                                    ++forbidIt;
-                                }
-                                if (!forbidden) {
-                                    foundNameSet.insert(FoundNameEntry(*nit, dit->first, dit->second));
+                                if (transport & dit->second.first) {
+                                    foundNameSet.insert(FoundNameEntry(*nit, dit->first, dit->second.second));
                                 }
                             }
                             ++dit;
@@ -3370,7 +3570,7 @@ void AllJoynObj::FoundNames(const qcc::String& busAddr,
                         NameMapEntry& nme = it->second;
                         nme.timestamp = GetTimestamp64();
 
-                        // need to move the alarm ttl seconds into the future.
+                        /* need to move the alarm ttl seconds into the future. */
                         const uint32_t timeout = ttl * 1000;
                         AllJoynObj* pObj = this;
                         Alarm newAlarm(timeout, pObj, NameMapEntry::truthiness);
@@ -3378,7 +3578,7 @@ void AllJoynObj::FoundNames(const qcc::String& busAddr,
                         nme.alarm = newAlarm;
 
                         if (ER_OK != status) {
-                            // This is expected if a prior name set changed in any way (order, removed entry, etc)
+                            /* This is expected if a prior name set changed in any way (order, removed entry, etc) */
                             status = timer.AddAlarm(nme.alarm);
                             if (ER_OK != status && ER_TIMER_EXITING != status) {
                                 QCC_LogError(status, ("Failed to update alarm"));
@@ -3390,7 +3590,7 @@ void AllJoynObj::FoundNames(const qcc::String& busAddr,
                         }
                     } else if (!notimers) {
                         NameMapEntry& nme = it->second;
-                        // Just in case ordering changed, remove any spurious timer
+                        /* Just in case ordering changed, remove any spurious timer */
                         timer.RemoveAlarm(nme.alarm, false);
                     }
                 }
@@ -3418,11 +3618,31 @@ void AllJoynObj::FoundNames(const qcc::String& busAddr,
         ++fit;
     }
 
-    /* Send LostAdvetisedName signals */
     set<String>::const_iterator lit = lostNameSet.begin();
     while (lit != lostNameSet.end()) {
-        SendLostAdvertisedName(*lit++, transport);
+        /* Send LostAdvetisedName signals */
+        SendLostAdvertisedName(*lit, transport);
+        /* Clean advAliasMap */
+        CleanAdvAliasMap(*lit, transport);
+        lit++;
     }
+}
+
+void AllJoynObj::CleanAdvAliasMap(const String& name, const TransportMask mask)
+{
+    QCC_DbgTrace(("AllJoynObj::CleanAdvAliasMap(%s, 0x%x): size=%d", name.c_str(), mask, advAliasMap.size()));
+
+    /* Clean advAliasMap */
+    AcquireLocks();
+    multimap<String, pair<String, TransportMask> >::iterator ait = advAliasMap.begin();
+    while (ait != advAliasMap.end()) {
+        if ((ait->second.first == name) && ((ait->second.second & mask) != 0)) {
+            advAliasMap.erase(ait++);
+        } else {
+            ++ait;
+        }
+    }
+    ReleaseLocks();
 }
 
 QStatus AllJoynObj::SendFoundAdvertisedName(const String& dest,
@@ -3449,10 +3669,10 @@ QStatus AllJoynObj::SendLostAdvertisedName(const String& name, TransportMask tra
     AcquireLocks();
     vector<pair<String, String> > sigVec;
     if (0 < discoverMap.size()) {
-        multimap<String, String>::const_iterator dit = discoverMap.lower_bound(name[0]);
+        multimap<qcc::String, pair<TransportMask, qcc::String> >::const_iterator dit = discoverMap.lower_bound(name[0]);
         while ((dit != discoverMap.end()) && (dit->first.compare(name) <= 0)) {
-            if (name.compare(0, dit->first.size(), dit->first) == 0) {
-                sigVec.push_back(pair<String, String>(dit->first, dit->second));
+            if (name.compare(0, dit->first.size(), dit->first) == 0 && (dit->second.first & transport)) {
+                sigVec.push_back(pair<String, String>(dit->first, dit->second.second));
             }
             ++dit;
         }
@@ -3487,8 +3707,12 @@ void AllJoynObj::AlarmTriggered(const Alarm& alarm, QStatus reason)
             while (it != nameMap.end()) {
                 NameMapEntry& nme = it->second;
                 if ((now - nme.timestamp) >= nme.ttl) {
+                    /* Send LostAdvertisedName */
                     QCC_DbgPrintf(("Expiring discovered name %s for guid %s", it->first.c_str(), nme.guid.c_str()));
                     SendLostAdvertisedName(it->first, nme.transport);
+                    /* Clean advAliasMap */
+                    CleanAdvAliasMap(it->first, nme.transport);
+                    /* Remove alarm */
                     timer.RemoveAlarm(nme.alarm, false);
                     nme.alarm->SetContext((void*)false);
                     nameMap.erase(it++);
@@ -3500,6 +3724,49 @@ void AllJoynObj::AlarmTriggered(const Alarm& alarm, QStatus reason)
         ReleaseLocks();
     }
 }
+
+void AllJoynObj::CancelSessionlessMessage(const InterfaceDescription::Member* member, Message& msg)
+{
+    size_t numArgs;
+    const MsgArg* args;
+    msg->GetArgs(numArgs, args);
+
+    uint32_t serialNum = args[0].v_uint32;
+    qcc::String sender = msg->GetSender();
+
+    SessionlessObj& sessionlessObj = busController->GetSessionlessObj();
+    QStatus status = sessionlessObj.CancelMessage(sender, serialNum);
+    if (status != ER_OK) {
+        QCC_LogError(status, ("SessionlessObj::CancelMessage failed"));
+    }
+
+    /* Form response and send it */
+    MsgArg replyArg;
+    uint32_t replyCode;
+    switch (status) {
+    case ER_OK:
+        replyCode = ALLJOYN_CANCELSESSIONLESS_REPLY_SUCCESS;
+        break;
+
+    case ER_BUS_NO_SUCH_MESSAGE:
+        replyCode = ALLJOYN_CANCELSESSIONLESS_REPLY_NO_SUCH_MSG;
+        break;
+
+    case ER_BUS_NOT_ALLOWED:
+        replyCode = ALLJOYN_CANCELSESSIONLESS_REPLY_NOT_ALLOWED;
+        break;
+
+    default:
+        replyCode = ALLJOYN_CANCELSESSIONLESS_REPLY_FAILED;
+        break;
+    }
+    replyArg.Set("u", replyCode);
+    status = MethodReply(msg, &replyArg, 1);
+    if (ER_OK != status) {
+        QCC_LogError(status, ("AllJoynObj::CancelSessionlessMessage() failed to send reply message"));
+    }
+}
+
 
 void AllJoynObj::BusConnectionLost(const qcc::String& busAddr)
 {

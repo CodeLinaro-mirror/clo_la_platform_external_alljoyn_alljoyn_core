@@ -101,6 +101,8 @@ typedef enum {
     ER_INVALID_GUID = 0x101e /**< String is not a hex encoded GUID string */,
     ER_THREADPOOL_EXHAUSTED = 0x101f /**< A thread pool has reached its specified concurrency */,
     ER_THREADPOOL_STOPPING = 0x1020 /**< Cannot execute a closure on a stopping thread pool */,
+    ER_INVALID_STREAM = 0x1021 /**< Attempt to reference non-existent stream entry */,
+    ER_TIMER_FULL = 0x1022 /**< Attempt to reference non-existent stream entry */,
     ER_NONE = 0xffff /**< No error code to report */,
     ER_BUS_ERRORS = 0x9000 /**< Error code block for ALLJOYN wire protocol */,
     ER_BUS_READ_ERROR = 0x9001 /**< Error attempting to read */,
@@ -308,7 +310,26 @@ typedef enum {
     ER_RENDEZVOUS_SERVER_ROOT_CERTIFICATE_UNINITIALIZED = 0x90d8 /**< Rendezvous Server root ceritificate uninitialized. */,
     ER_BUS_NO_SUCH_ANNOTATION = 0x90d9 /**< No such annotation for a GET or SET operation  */,
     ER_BUS_ANNOTATION_ALREADY_EXISTS = 0x90da /**< Attempt to add an annotation to an interface or property that already exists */,
-    ER_SOCK_CLOSING = 0x90db /**< Socket close in progress */
+    ER_SOCK_CLOSING = 0x90db /**< Socket close in progress */,
+    ER_NO_SUCH_DEVICE = 0x90dc /**< A referenced device cannot be located */,
+    ER_P2P = 0x90dd /**< An error occurred in a Wi-Fi Direct helper method call */,
+    ER_P2P_TIMEOUT = 0x90de /**< A timeout occurred in a Wi-Fi Direct helper method call */,
+    ER_P2P_NOT_CONNECTED = 0x90df /**< A required Wi-Fi Direct network connection does not exist */,
+    ER_BAD_TRANSPORT_MASK = 0x90e0 /**< Exactly one mask bit was not set in the provided TransportMask */,
+    ER_PROXIMITY_CONNECTION_ESTABLISH_FAIL = 0x90e1 /**< Fail to establish P2P proximity connection */,
+    ER_PROXIMITY_NO_PEERS_FOUND = 0x90e2 /**< Cannot find proximity P2P peers */,
+    ER_BUS_OBJECT_NOT_REGISTERED = 0x90e3 /**< Operation not permitted on unregistered bus object */,
+    ER_P2P_DISABLED = 0x90e4 /**< Wi-Fi Direct is disabled on the device */,
+    ER_P2P_BUSY = 0x90e5 /**< Wi-Fi Direct resources are in busy state */,
+    ER_BUS_INCOMPATIBLE_DAEMON = 0x90e6 /**< The daemon version is too old to be used by this client */,
+    ER_P2P_NO_GO = 0x90e7 /**< Attempt to execute a Wi-Fi Direct GO-related operation while STA */,
+    ER_P2P_NO_STA = 0x90e8 /**< Attempt to execute a Wi-Fi Direct STA-related operation while GO */,
+    ER_P2P_FORBIDDEN = 0x90e9 /**< Attempt to execute a forbidden Wi-Fi Direct operation */,
+    ER_ALLJOYN_ONAPPSUSPEND_REPLY_FAILED = 0x90ea /**< OnAppSuspend reply: Failed */,
+    ER_ALLJOYN_ONAPPSUSPEND_REPLY_UNSUPPORTED = 0x90eb /**< OnAppSuspend reply: Unsupported operation */,
+    ER_ALLJOYN_ONAPPRESUME_REPLY_FAILED = 0x90ec /**< OnAppResume reply: Failed */,
+    ER_ALLJOYN_ONAPPRESUME_REPLY_UNSUPPORTED = 0x90ed /**< OnAppResume reply: Unsupported operation */,
+    ER_BUS_NO_SUCH_MESSAGE = 0x90ee /**< Message not found */
 } QStatus;
 
 /**

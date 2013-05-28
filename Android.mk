@@ -1,28 +1,16 @@
 LOCAL_PATH := $(call my-dir)
 
-# Rules to build liballjoyn.a
-
-include $(CLEAR_VARS)
-
-LOCAL_CPP_EXTENSION := .cc
-
-LOCAL_SDK_VERSION := 8
-LOCAL_NDK_STL_VARIANT := gnustl_static
-
-LOCAL_CFLAGS += \
-	-DQCC_CPU_ARM \
-	-DQCC_OS_ANDROID \
-	-DQCC_OS_GROUP_POSIX \
-	-D_GLIBCXX_PERMIT_BACKWARD_HASH
-
-LOCAL_C_INCLUDES := \
+ALLJOYN_C_INCLUDES := \
 	external/alljoyn/common/inc \
+	external/alljoyn/alljoyn_core/daemon \
 	external/alljoyn/alljoyn_core/inc \
+	external/alljoyn/alljoyn_core/inc/alljoyn \
 	external/alljoyn/alljoyn_core/src \
 	external/alljoyn/alljoyn_core/autogen \
+	external/alljoyn/alljoyn_core/autogen/alljoyn \
 	external/openssl/include 
 
-LOCAL_SRC_FILES := \
+ALLJOYN_COMMON_SRC_FILES := \
 	../common/src/ASN1.cc \
 	../common/src/BigNum.cc \
 	../common/src/BufferedSink.cc \
@@ -32,6 +20,7 @@ LOCAL_SRC_FILES := \
 	../common/src/CryptoSRP.cc \
 	../common/src/Debug.cc \
 	../common/src/GUID.cc \
+	../common/src/IODispatch.cc \
 	../common/src/IPAddress.cc \
 	../common/src/KeyBlob.cc \
 	../common/src/Logger.cc \
@@ -63,11 +52,12 @@ LOCAL_SRC_FILES := \
 	../common/crypto/openssl/CryptoRSA.cc \
 	../common/crypto/openssl/CryptoRand.cc
 
-LOCAL_SRC_FILES += \
+ALLJOYN_CORE_SRC_FILES := \
 	src/AllJoynCrypto.cc \
 	src/AllJoynPeerObj.cc \
 	src/AllJoynStd.cc \
 	src/AuthMechLogon.cc \
+	src/AuthMechPIN.cc \
 	src/AuthMechRSA.cc \
 	src/AuthMechSRP.cc \
 	src/BusAttachment.cc \
@@ -89,6 +79,7 @@ LOCAL_SRC_FILES += \
 	src/MethodTable.cc \
 	src/MsgArg.cc \
 	src/NullTransport.cc \
+	src/PasswordManager.cc \
 	src/PeerState.cc \
 	src/ProtectedAuthListener.cc \
 	src/ProxyBusObject.cc \
@@ -101,14 +92,33 @@ LOCAL_SRC_FILES += \
 	src/Transport.cc \
 	src/TransportList.cc \
 	src/XmlHelper.cc \
-	src/posix/ClientTransport.cc \
-	src/posix/android/PermissionDB.cc \
-	src/posix/android/PermissionMgr.cc
+	src/posix/ClientTransport.cc
 
-
-LOCAL_SRC_FILES += \
+ALLJOYN_AUTOGEN_SRC_FILES := \
 	autogen/Status.cc \
 	autogen/version.cc
+
+# Rules to build liballjoyn shared library
+#==============================================================================
+include $(CLEAR_VARS)
+
+LOCAL_CPP_EXTENSION := .cc
+
+LOCAL_SDK_VERSION := 8
+LOCAL_NDK_STL_VARIANT := gnustl_static
+
+LOCAL_CFLAGS += \
+	-DQCC_CPU_ARM \
+	-DQCC_OS_ANDROID \
+	-DQCC_OS_GROUP_POSIX \
+	-D_GLIBCXX_PERMIT_BACKWARD_HASH
+
+LOCAL_C_INCLUDES := $(ALLJOYN_C_INCLUDES)
+
+LOCAL_SRC_FILES := \
+	$(ALLJOYN_COMMON_SRC_FILES) \
+	$(ALLJOYN_CORE_SRC_FILES) \
+	$(ALLJOYN_AUTOGEN_SRC_FILES) 
 
 LOCAL_SHARED_LIBRARIES := \
 	libcrypto \
@@ -126,7 +136,47 @@ LOCAL_MODULE := liballjoyn
 
 include $(BUILD_SHARED_LIBRARY)
 
+# Rules to build liballjoyn static library
+#==============================================================================
+include $(CLEAR_VARS)
+
+LOCAL_CPP_EXTENSION := .cc
+
+LOCAL_SDK_VERSION := 8
+LOCAL_NDK_STL_VARIANT := gnustl_static
+
+LOCAL_CFLAGS += \
+	-DQCC_CPU_ARM \
+	-DQCC_OS_ANDROID \
+	-DQCC_OS_GROUP_POSIX \
+	-D_GLIBCXX_PERMIT_BACKWARD_HASH
+
+LOCAL_C_INCLUDES := $(ALLJOYN_C_INCLUDES)
+
+LOCAL_SRC_FILES := \
+	$(ALLJOYN_COMMON_SRC_FILES) \
+	$(ALLJOYN_CORE_SRC_FILES) \
+	$(ALLJOYN_AUTOGEN_SRC_FILES)
+
+LOCAL_SHARED_LIBRARIES := \
+	libcrypto \
+	libssl \
+	liblog
+
+LOCAL_PRELINK_MODULE := false
+
+LOCAL_REQUIRED_MODULES := \
+	external/openssl/crypto/libcrypto \
+	external/openssl/ssl/libssl
+
+LOCAL_MODULE_TAGS := optional
+
+LOCAL_MODULE := liballjoyn_static
+
+include $(BUILD_STATIC_LIBRARY)
+
 # Rules to build alljoyn-daemon
+#==============================================================================
 
 include $(CLEAR_VARS)
 
@@ -145,11 +195,13 @@ alljoyn_ndk_source_root := $(HISTORICAL_NDK_VERSIONS_ROOT)/android-ndk-r6/source
 
 LOCAL_C_INCLUDES := \
 	external/alljoyn/alljoyn_core/autogen \
+	external/alljoyn/alljoyn_core/autogen/alljoyn \
 	external/alljoyn/alljoyn_core/daemon \
 	external/alljoyn/alljoyn_core/daemon/ice \
 	external/alljoyn/alljoyn_core/daemon/ns \
 	external/alljoyn/alljoyn_core/daemon/posix \
 	external/alljoyn/alljoyn_core/inc \
+	external/alljoyn/alljoyn_core/inc/alljoyn \
 	external/alljoyn/alljoyn_core/JSON \
 	external/alljoyn/alljoyn_core/src \
 	external/alljoyn/common/inc \
@@ -175,11 +227,14 @@ LOCAL_SRC_FILES := \
 	daemon/PacketEngine.cc \
 	daemon/PacketEngineStream.cc \
 	daemon/PacketPool.cc \
+	daemon/PermissionMgr.cc \
 	daemon/RuleTable.cc \
+	daemon/SessionlessObj.cc \
 	daemon/TCPTransport.cc \
 	daemon/UDPPacketStream.cc \
 	daemon/VirtualEndpoint.cc \
-	daemon/android/P2PHelperInterface.cc \
+	daemon/android/PermissionDB.cc \
+	daemon/android/PermissionMgr.cc \
 	daemon/bt_bluez/AdapterObject.cc \
 	daemon/bt_bluez/BTAccessor.cc \
 	daemon/bt_bluez/BlueZHCIUtils.cc \
@@ -230,9 +285,7 @@ LOCAL_SRC_FILES := \
 	daemon/posix/Socket.cc \
 	daemon/posix/daemon-main.cc \
 
-LOCAL_SRC_FILES += \
-	autogen/Status.cc \
-	autogen/version.cc
+LOCAL_SRC_FILES += $(ALLJOYN_AUTOGEN_SRC_FILES)
 
 LOCAL_SHARED_LIBRARIES := \
 	liballjoyn \
@@ -251,6 +304,7 @@ LOCAL_MODULE := alljoyn-daemon
 include $(BUILD_EXECUTABLE)
 
 # Rules to build libAllJoynAndroidExt.so
+#==============================================================================
 include $(CLEAR_VARS)
 LOCAL_CPP_EXTENSION := .cpp
 
@@ -268,7 +322,9 @@ LOCAL_CFLAGS := \
 LOCAL_C_INCLUDES := \
 	external/alljoyn/alljoyn_core/alljoyn_android/alljoyn_android_ext/jni \
 	external/alljoyn/alljoyn_core/autogen \
+	external/alljoyn/alljoyn_core/autogen/alljoyn \
 	external/alljoyn/alljoyn_core/inc \
+	external/alljoyn/alljoyn_core/inc/alljoyn \
 	external/alljoyn/alljoyn_core/JSON \
 	external/alljoyn/common/inc \
 	external/alljoyn/common/inc/qcc \
@@ -295,52 +351,8 @@ LOCAL_ARM_MODE := arm
 
 include $(BUILD_SHARED_LIBRARY)
 
-# Rules to build libP2pHelperService.so
-include $(CLEAR_VARS)
-LOCAL_CPP_EXTENSION := .cpp
-
-# NOTE1: flag "-Wno-psabi" removes warning about GCC 4.4 va_list warning
-# NOTE2: flag "-Wno-write-strings" removes warning about deprecated conversion
-#        from string constant to char*
-#
-LOCAL_CFLAGS := \
-	-Wno-psabi \
-	-Wno-write-strings \
-	-DQCC_CPU_ARM \
-	-DQCC_OS_ANDROID \
-	-DQCC_OS_GROUP_POSIX
-
-LOCAL_C_INCLUDES := \
-	external/alljoyn/alljoyn_core/alljoyn_android/alljoyn_android_p2pservice/jni \
-	external/alljoyn/alljoyn_core/autogen \
-	external/alljoyn/alljoyn_core/inc \
-	external/alljoyn/alljoyn_core/JSON \
-	external/alljoyn/common/inc \
-	external/alljoyn/common/inc/qcc \
-	external/openssl/include \
-
-LOCAL_SRC_FILES := \
-	alljoyn_android/alljoyn_android_p2pservice/jni/P2pHelperService.cpp
-
-LOCAL_SHARED_LIBRARIES := \
-	liballjoyn \
-	libcrypto \
-	libssl \
-	liblog
-
-LOCAL_REQUIRED_MODULES := \
-	external/alljoyn/alljoyn_core/liballjoyn \
-	external/openssl/crypto/libcrypto \
-	external/openssl/ssl/libssl
-
-LOCAL_MODULE_TAGS := optional
-LOCAL_MODULE := libP2pHelperService
-
-LOCAL_ARM_MODE := arm
-
-include $(BUILD_SHARED_LIBRARY)
-
 # Rules to build AllJoynAndroidExt.apk
+#==============================================================================
 include $(CLEAR_VARS)
 LOCAL_PATH := $(LOCAL_PATH)/alljoyn_android/alljoyn_android_ext
 LOCAL_MODULE_TAGS := optional
@@ -359,24 +371,3 @@ LOCAL_JNI_SHARED_LIBRARIES := libAllJoynAndroidExt
 
 include $(BUILD_PACKAGE)
 
-#
-# Exclude the P2pService for the time being.
-#
-# Rules to build P2pService.apk
-#include $(CLEAR_VARS)
-#LOCAL_PATH := $(LOCAL_PATH)/../alljoyn_android_p2pservice
-#LOCAL_MODULE_TAGS := optional
-
-#LOCAL_SRC_FILES := $(call all-subdir-java-files)
-#LOCAL_SRC_FILES := \
-#	src/org/alljoyn/bus/p2p/service/P2pHelperAndroidActivity.java \
-#	src/org/alljoyn/bus/p2p/service/P2pHelperAndroidService.java \
-#	src/org/alljoyn/bus/p2p/service/P2pInterface.java \
-#	src/org/alljoyn/bus/p2p/service/P2pManager.java \
-#	src/org/alljoyn/bus/p2p/service/P2pReceiver.java
-
-#LOCAL_PACKAGE_NAME := AllJoynP2pService
-#LOCAL_CERTIFICATE := platform
-#LOCAL_JNI_SHARED_LIBRARIES := libP2pHelperService
-
-#include $(BUILD_PACKAGE)

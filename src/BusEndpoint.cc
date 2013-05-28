@@ -21,20 +21,17 @@
 
 #include <qcc/platform.h>
 #include <qcc/GUID.h>
+#include <qcc/Debug.h>
 #include <qcc/Thread.h>
 
 #include <BusEndpoint.h>
 
+#define QCC_MODULE "ALLJOYN"
+
 using namespace qcc;
 using namespace ajn;
 
-BusEndpoint::~BusEndpoint()
-{
-    /* Wait for any threads running in PushMessage to exit */
-    WaitForZeroPushCount();
-}
-
-String BusEndpoint::GetControllerUniqueName() const {
+String _BusEndpoint::GetControllerUniqueName() const {
 
     /* An endpoint with unique name :X.Y has a controller with a unique name :X.1 */
     String ret = GetUniqueName();
@@ -43,9 +40,9 @@ String BusEndpoint::GetControllerUniqueName() const {
     return ret;
 }
 
-void BusEndpoint::WaitForZeroPushCount()
+void _BusEndpoint::Invalidate()
 {
-    while (pushCount > 0) {
-        qcc::Sleep(3);
-    }
+    QCC_DbgPrintf(("Invalidating endpoint type=%d %s", endpointType, GetUniqueName().c_str()));
+    isValid = false;
 }
+

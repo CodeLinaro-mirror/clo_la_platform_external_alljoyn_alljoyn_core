@@ -32,6 +32,7 @@
 
 #include "NameTable.h"
 #include "VirtualEndpoint.h"
+#include "EndpointHelper.h"
 
 #include <alljoyn/DBusStd.h>
 
@@ -57,12 +58,12 @@ void NameTable::SetGUID(const qcc::GUID128& guid)
 
 void NameTable::AddUniqueName(BusEndpoint& endpoint)
 {
-    QCC_DbgTrace(("NameTable::AddUniqueName(%s)", endpoint.GetUniqueName().c_str()));
+    QCC_DbgTrace(("NameTable::AddUniqueName(%s)", endpoint->GetUniqueName().c_str()));
 
-    const qcc::String& uniqueName = endpoint.GetUniqueName();
+    const qcc::String& uniqueName = endpoint->GetUniqueName();
     QCC_DbgPrintf(("Add unique name %s", uniqueName.c_str()));
     lock.Lock(MUTEX_CONTEXT);
-    uniqueNames[uniqueName] = &endpoint;
+    uniqueNames[uniqueName] = endpoint;
     lock.Unlock(MUTEX_CONTEXT);
 
     /* Notify listeners */
@@ -75,12 +76,12 @@ void NameTable::RemoveUniqueName(const qcc::String& uniqueName)
 
     /* Erase the unique bus name and any well-known names that use the same endpoint */
     lock.Lock(MUTEX_CONTEXT);
-    STL_NAMESPACE_PREFIX::unordered_map<qcc::String, BusEndpoint*, Hash, Equal>::iterator it = uniqueNames.find(uniqueName);
+    unordered_map<qcc::String, BusEndpoint, Hash, Equal>::iterator it = uniqueNames.find(uniqueName);
     if (it != uniqueNames.end()) {
-        BusEndpoint* endpoint = it->second;
+        BusEndpoint endpoint = it->second;
 
         /* Remove well-known names asssociated with uniqueName */
-        STL_NAMESPACE_PREFIX::unordered_map<qcc::String, deque<NameQueueEntry>, Hash, Equal>::iterator ait = aliasNames.begin();
+        unordered_map<qcc::String, deque<NameQueueEntry>, Hash, Equal>::iterator ait = aliasNames.begin();
         while (ait != aliasNames.end()) {
             deque<NameQueueEntry>::iterator lit = ait->second.begin();
             bool startOver = false;
@@ -88,15 +89,23 @@ void NameTable::RemoveUniqueName(const qcc::String& uniqueName)
                 if (lit->endpointName == endpoint->GetUniqueName()) {
                     if (lit == ait->second.begin()) {
                         uint32_t disposition;
-                        RemoveAlias(ait->first, endpoint->GetUniqueName(), disposition, NULL, NULL);
+                        String alias = ait->first;
+                        String epName = endpoint->GetUniqueName();
+                        /* Must unlock before calling RemoveAlias because it can call out (and cannot be locked at the time) */
+                        lock.Unlock(MUTEX_CONTEXT);
+                        RemoveAlias(alias, epName, disposition, NULL, NULL);
+                        lock.Lock(MUTEX_CONTEXT);
+                        /* Make sure iterator is still valid */
+                        it = uniqueNames.find(uniqueName);
+                        if (it == uniqueNames.end()) {
+                            break;
+                        }
                         if (DBUS_RELEASE_NAME_REPLY_RELEASED == disposition) {
                             ait = aliasNames.begin();
                             startOver = true;
                             break;
                         } else {
-                            QCC_LogError(ER_FAIL, ("Failed to release %s from %s",
-                                                   ait->first.c_str(),
-                                                   endpoint->GetUniqueName().c_str()));
+                            QCC_LogError(ER_FAIL, ("Failed to release %s from %s", alias.c_str(), epName.c_str()));
                             break;
                         }
                     } else {
@@ -112,10 +121,12 @@ void NameTable::RemoveUniqueName(const qcc::String& uniqueName)
             }
         }
 
-        uniqueNames.erase(it);
-        lock.Unlock(MUTEX_CONTEXT);
-        QCC_DbgPrintf(("Removed ep=%s from name table", uniqueName.c_str()));
+        if (it != uniqueNames.end()) {
+            uniqueNames.erase(it);
+            QCC_DbgPrintf(("Removed ep=%s from name table", uniqueName.c_str()));
+        }
 
+        lock.Unlock(MUTEX_CONTEXT);
         /* Notify listeners */
         CallListeners(uniqueName, &uniqueName, NULL);
     } else {
@@ -135,9 +146,9 @@ QStatus NameTable::AddAlias(const qcc::String& aliasName,
     QCC_DbgTrace(("NameTable: AddAlias(%s, %s)", aliasName.c_str(), uniqueName.c_str()));
 
     lock.Lock(MUTEX_CONTEXT);
-    STL_NAMESPACE_PREFIX::unordered_map<qcc::String, BusEndpoint*, Hash, Equal>::const_iterator it = uniqueNames.find(uniqueName);
+    unordered_map<qcc::String, BusEndpoint, Hash, Equal>::const_iterator it = uniqueNames.find(uniqueName);
     if (it != uniqueNames.end()) {
-        STL_NAMESPACE_PREFIX::unordered_map<qcc::String, deque<NameQueueEntry>, Hash, Equal>::iterator wasIt = aliasNames.find(aliasName);
+        unordered_map<qcc::String, deque<NameQueueEntry>, Hash, Equal>::iterator wasIt = aliasNames.find(aliasName);
         NameQueueEntry entry = { uniqueName, flags };
         const qcc::String* origOwner = NULL;
         const qcc::String* newOwner = NULL;
@@ -171,7 +182,7 @@ QStatus NameTable::AddAlias(const qcc::String& aliasName,
             newOwner = &uniqueName;
 
             /* Check to see if we are overriding a virtual (remote) name */
-            map<qcc::StringMapKey, VirtualEndpoint*>::const_iterator vit = virtualAliasNames.find(aliasName);
+            map<qcc::StringMapKey, VirtualEndpoint>::const_iterator vit = virtualAliasNames.find(aliasName);
             if (vit != virtualAliasNames.end()) {
                 origOwner = &vit->second->GetUniqueName();
             }
@@ -198,8 +209,8 @@ void NameTable::RemoveAlias(const qcc::String& aliasName,
                             NameListener* listener,
                             void* context)
 {
-    const qcc::String* oldOwner = NULL;
-    const qcc::String* newOwner = NULL;
+    qcc::String oldOwner;
+    qcc::String newOwner;
     qcc::String aliasNameCopy(aliasName);
 
     QCC_DbgTrace(("NameTable: RemoveAlias(%s, %s)", aliasName.c_str(), ownerName.c_str()));
@@ -207,7 +218,7 @@ void NameTable::RemoveAlias(const qcc::String& aliasName,
     lock.Lock(MUTEX_CONTEXT);
 
     /* Find endpoint for aliasName */
-    STL_NAMESPACE_PREFIX::unordered_map<qcc::String, deque<NameQueueEntry>, Hash, Equal>::iterator it = aliasNames.find(aliasName);
+    unordered_map<qcc::String, deque<NameQueueEntry>, Hash, Equal>::iterator it = aliasNames.find(aliasName);
     if (it != aliasNames.end()) {
         deque<NameQueueEntry>& queue = it->second;
 
@@ -216,18 +227,20 @@ void NameTable::RemoveAlias(const qcc::String& aliasName,
             /* Remove primary */
             if (queue.size() > 1) {
                 queue.pop_front();
-                BusEndpoint* ep = FindEndpoint(queue[0].endpointName);
-                newOwner = ep ? &queue[0].endpointName : NULL;
+                BusEndpoint ep = FindEndpoint(queue[0].endpointName);
+                if (ep->IsValid()) {
+                    newOwner = queue[0].endpointName;
+                }
             }
-            if (!newOwner) {
+            if (newOwner.empty()) {
                 /* Check to see if there is a (now unmasked) remote owner for the alias */
-                map<qcc::StringMapKey, VirtualEndpoint*>::const_iterator vit = virtualAliasNames.find(aliasName);
+                map<qcc::StringMapKey, VirtualEndpoint>::const_iterator vit = virtualAliasNames.find(aliasName);
                 if (vit != virtualAliasNames.end()) {
-                    newOwner = &vit->second->GetUniqueName();
+                    newOwner = vit->second->GetUniqueName();
                 }
                 aliasNames.erase(it);
             }
-            oldOwner = &ownerName;
+            oldOwner = ownerName;
             disposition = DBUS_RELEASE_NAME_REPLY_RELEASED;
         } else {
             /* Alias is not owned by ownerName */
@@ -242,50 +255,50 @@ void NameTable::RemoveAlias(const qcc::String& aliasName,
     if (listener) {
         listener->RemoveAliasComplete(aliasNameCopy, disposition, context);
     }
-    if (oldOwner) {
-        CallListeners(aliasNameCopy, oldOwner, newOwner);
+    if (!oldOwner.empty()) {
+        CallListeners(aliasNameCopy, &oldOwner, newOwner.empty() ? NULL : &newOwner);
     }
 }
 
-BusEndpoint* NameTable::FindEndpoint(const qcc::String& busName) const
+BusEndpoint NameTable::FindEndpoint(const qcc::String& busName) const
 {
-    BusEndpoint* ret = NULL;
+    BusEndpoint ep;
 
     lock.Lock(MUTEX_CONTEXT);
     if (busName[0] == ':') {
-        STL_NAMESPACE_PREFIX::unordered_map<qcc::String, BusEndpoint*, Hash, Equal>::const_iterator it = uniqueNames.find(busName);
+        unordered_map<qcc::String, BusEndpoint, Hash, Equal>::const_iterator it = uniqueNames.find(busName);
         if (it != uniqueNames.end()) {
-            ret = it->second;
+            ep = it->second;
         }
-
     } else {
-        STL_NAMESPACE_PREFIX::unordered_map<qcc::String, deque<NameQueueEntry>, Hash, Equal>::const_iterator it = aliasNames.find(busName);
+        unordered_map<qcc::String, deque<NameQueueEntry>, Hash, Equal>::const_iterator it = aliasNames.find(busName);
         if (it != aliasNames.end()) {
             assert(!it->second.empty());
-            ret = FindEndpoint(it->second[0].endpointName);
+            ep = FindEndpoint(it->second[0].endpointName);
         }
         /* Fallback to virtual (remote) aliases if a suitable local one cannot be found */
-        if (NULL == ret) {
-            map<qcc::StringMapKey, VirtualEndpoint*>::const_iterator vit = virtualAliasNames.find(busName);
+        if (!ep->IsValid()) {
+            map<qcc::StringMapKey, VirtualEndpoint>::const_iterator vit = virtualAliasNames.find(busName);
             if (vit != virtualAliasNames.end()) {
-                ret = vit->second;
+                VirtualEndpoint vep = vit->second;
+                ep = BusEndpoint::cast(vep);
             }
         }
     }
     lock.Unlock(MUTEX_CONTEXT);
-    return ret;
+    return ep;
 }
 
 void NameTable::GetBusNames(vector<qcc::String>& names) const
 {
     lock.Lock(MUTEX_CONTEXT);
 
-    STL_NAMESPACE_PREFIX::unordered_map<qcc::String, deque<NameQueueEntry>, Hash, Equal>::const_iterator it = aliasNames.begin();
+    unordered_map<qcc::String, deque<NameQueueEntry>, Hash, Equal>::const_iterator it = aliasNames.begin();
     while (it != aliasNames.end()) {
         names.push_back(it->first);
         ++it;
     }
-    STL_NAMESPACE_PREFIX::unordered_map<qcc::String, BusEndpoint*, Hash, Equal>::const_iterator uit = uniqueNames.begin();
+    unordered_map<qcc::String, BusEndpoint, Hash, Equal>::const_iterator uit = uniqueNames.begin();
     while (uit != uniqueNames.end()) {
         names.push_back(uit->first);
         ++uit;
@@ -297,26 +310,27 @@ void NameTable::GetUniqueNamesAndAliases(vector<pair<qcc::String, vector<qcc::St
 {
 
     /* Create a intermediate map to avoid N^2 perf */
-    multimap<const BusEndpoint*, qcc::String> epMap;
+    multimap<BusEndpoint, qcc::String> epMap;
     lock.Lock(MUTEX_CONTEXT);
-    STL_NAMESPACE_PREFIX::unordered_map<qcc::String, BusEndpoint*, Hash, Equal>::const_iterator uit = uniqueNames.begin();
+    unordered_map<qcc::String, BusEndpoint, Hash, Equal>::const_iterator uit = uniqueNames.begin();
     while (uit != uniqueNames.end()) {
-        epMap.insert(pair<const BusEndpoint*, qcc::String>(uit->second, uit->first));
+        epMap.insert(pair<const BusEndpoint, qcc::String>(uit->second, uit->first));
         ++uit;
     }
-    STL_NAMESPACE_PREFIX::unordered_map<qcc::String, deque<NameQueueEntry>, Hash, Equal>::const_iterator ait = aliasNames.begin();
+    unordered_map<qcc::String, deque<NameQueueEntry>, Hash, Equal>::const_iterator ait = aliasNames.begin();
     while (ait != aliasNames.end()) {
         if (!ait->second.empty()) {
-            BusEndpoint* ep = FindEndpoint(ait->second.front().endpointName);
-            if (ep) {
-                epMap.insert(pair<const BusEndpoint*, qcc::String>(ep, ait->first));
+            BusEndpoint ep = FindEndpoint(ait->second.front().endpointName);
+            if (ep->IsValid()) {
+                epMap.insert(pair<BusEndpoint, qcc::String>(ep, ait->first));
             }
         }
         ++ait;
     }
-    map<StringMapKey, VirtualEndpoint*>::const_iterator vit = virtualAliasNames.begin();
+    map<StringMapKey, VirtualEndpoint>::const_iterator vit = virtualAliasNames.begin();
     while (vit != virtualAliasNames.end()) {
-        epMap.insert(pair<const BusEndpoint*, qcc::String>(vit->second, vit->first.c_str()));
+        VirtualEndpoint vep = vit->second;
+        epMap.insert(pair<BusEndpoint, qcc::String>(BusEndpoint::cast(vep), vit->first.c_str()));
         ++vit;
     }
     lock.Unlock(MUTEX_CONTEXT);
@@ -324,8 +338,8 @@ void NameTable::GetUniqueNamesAndAliases(vector<pair<qcc::String, vector<qcc::St
     /* Fill in the caller's vector */
     qcc::String uniqueName;
     vector<qcc::String> aliasVec;
-    const BusEndpoint* lastEp = NULL;
-    multimap<const BusEndpoint*, qcc::String>::iterator it = epMap.begin();
+    BusEndpoint lastEp;
+    multimap<BusEndpoint, qcc::String>::iterator it = epMap.begin();
     names.reserve(uniqueNames.size());  // prevent dynamic resizing in loop
     while (true) {
         if ((it == epMap.end()) || (lastEp != it->first)) {
@@ -351,7 +365,7 @@ void NameTable::GetUniqueNamesAndAliases(vector<pair<qcc::String, vector<qcc::St
 
 void NameTable::GetQueuedNames(const qcc::String& busName, std::vector<qcc::String>& names)
 {
-    STL_NAMESPACE_PREFIX::unordered_map<qcc::String, deque<NameQueueEntry>, Hash, Equal>::iterator ait = aliasNames.find(busName.c_str());
+    unordered_map<qcc::String, deque<NameQueueEntry>, Hash, Equal>::iterator ait = aliasNames.find(busName.c_str());
     if (ait != aliasNames.end()) {
 
         names.reserve(ait->second.size()); //prevent dynamic resizing in loop
@@ -363,25 +377,29 @@ void NameTable::GetQueuedNames(const qcc::String& busName, std::vector<qcc::Stri
     }
 }
 
-void NameTable::RemoveVirtualAliases(VirtualEndpoint& ep)
+void NameTable::RemoveVirtualAliases(const qcc::String& epName)
 {
-    QCC_DbgTrace(("NameTable::RemoveVirtualAliases(%s)", ep.GetUniqueName().c_str()));
-
     lock.Lock(MUTEX_CONTEXT);
-    map<qcc::StringMapKey, VirtualEndpoint*>::iterator vit = virtualAliasNames.begin();
-    while (vit != virtualAliasNames.end()) {
-        if (vit->second == &ep) {
-            String alias = vit->first.c_str();
-            String epName = ep.GetUniqueName();
-            virtualAliasNames.erase(vit++);
-            if (aliasNames.find(alias) == aliasNames.end()) {
-                lock.Unlock(MUTEX_CONTEXT);
-                CallListeners(alias, &epName, NULL);
-                lock.Lock(MUTEX_CONTEXT);
-                vit = virtualAliasNames.upper_bound(alias);
+    BusEndpoint tempEp = FindEndpoint(epName);
+    VirtualEndpoint ep = VirtualEndpoint::cast(tempEp);
+
+    QCC_DbgTrace(("NameTable::RemoveVirtualAliases(%s)", ep->IsValid() ? ep->GetUniqueName().c_str() : "<none>"));
+
+    if (ep->IsValid()) {
+        map<qcc::StringMapKey, VirtualEndpoint>::iterator vit = virtualAliasNames.begin();
+        while (vit != virtualAliasNames.end()) {
+            if (vit->second == ep) {
+                String alias = vit->first.c_str();
+                virtualAliasNames.erase(vit++);
+                if (aliasNames.find(alias) == aliasNames.end()) {
+                    lock.Unlock(MUTEX_CONTEXT);
+                    CallListeners(alias, &epName, NULL);
+                    lock.Lock(MUTEX_CONTEXT);
+                    vit = virtualAliasNames.upper_bound(alias);
+                }
+            } else {
+                ++vit;
             }
-        } else {
-            ++vit;
         }
     }
     lock.Unlock(MUTEX_CONTEXT);
@@ -391,12 +409,16 @@ bool NameTable::SetVirtualAlias(const qcc::String& alias,
                                 VirtualEndpoint* newOwner,
                                 VirtualEndpoint& requestingEndpoint)
 {
-    QCC_DbgTrace(("NameTable::SetVirtualAlias(%s, %s, %s)", alias.c_str(), newOwner ? newOwner->GetUniqueName().c_str() : "<none>", requestingEndpoint.GetUniqueName().c_str()));
+    QCC_DbgTrace(("NameTable::SetVirtualAlias(%s, %s, %s)", alias.c_str(), newOwner ? (*newOwner)->GetUniqueName().c_str() : "<none>", requestingEndpoint->GetUniqueName().c_str()));
 
     lock.Lock(MUTEX_CONTEXT);
 
-    map<qcc::StringMapKey, VirtualEndpoint*>::iterator vit = virtualAliasNames.find(alias);
-    BusEndpoint* oldOwner = (vit == virtualAliasNames.end()) ? NULL : vit->second;
+    map<qcc::StringMapKey, VirtualEndpoint>::iterator vit = virtualAliasNames.find(alias);
+    VirtualEndpoint oldOwner;
+
+    if (vit != virtualAliasNames.end()) {
+        oldOwner = vit->second;
+    }
 
     /*
      * Virtual aliases cannot directly change ownership from one remote daemon to another.
@@ -404,9 +426,9 @@ bool NameTable::SetVirtualAlias(const qcc::String& alias,
      * Name changes are allowed within the same remote daemon or when the name is not already
      * owned.
      */
-    if (oldOwner) {
+    if (oldOwner->IsValid()) {
         const String& oldOwnerName = oldOwner->GetUniqueName();
-        const String& reqOwnerName = requestingEndpoint.GetUniqueName();
+        const String& reqOwnerName = requestingEndpoint->GetUniqueName();
         size_t oldPeriodOff = oldOwnerName.find_first_of('.');
         size_t reqPeriodOff = reqOwnerName.find_first_of('.');
         if ((oldPeriodOff == String::npos) || (0 != oldOwnerName.compare(0, oldPeriodOff, reqOwnerName, 0, reqPeriodOff))) {
@@ -415,17 +437,19 @@ bool NameTable::SetVirtualAlias(const qcc::String& alias,
         }
     }
 
-    bool madeChange = (oldOwner != newOwner);
     bool maskingLocalName = (aliasNames.find(alias) != aliasNames.end());
 
-    if (newOwner) {
-        virtualAliasNames[alias] = newOwner;
+    bool madeChange;
+    if (newOwner && (*newOwner)->IsValid()) {
+        madeChange = !newOwner->iden(oldOwner);
+        virtualAliasNames[alias] = *newOwner;
     } else {
+        madeChange = true;
         virtualAliasNames.erase(StringMapKey(alias));
     }
 
-    String oldName = oldOwner ? oldOwner->GetUniqueName() : "";
-    String newName = newOwner ? newOwner->GetUniqueName() : "";
+    String oldName = oldOwner->IsValid() ? oldOwner->GetUniqueName() : "";
+    String newName = newOwner ? (*newOwner)->GetUniqueName() : "";
 
     lock.Unlock(MUTEX_CONTEXT);
 

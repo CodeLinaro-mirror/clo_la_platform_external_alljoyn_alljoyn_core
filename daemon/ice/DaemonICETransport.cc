@@ -4,7 +4,7 @@
  */
 
 /******************************************************************************
- * Copyright 2012 Qualcomm Innovation Center, Inc.
+ * Copyright 2012-2013 Qualcomm Innovation Center, Inc.
  *
  *    Licensed under the Apache License, Version 2.0 (the "License");
  *    you may not use this file except in compliance with the License.
@@ -60,6 +60,7 @@ const uint32_t PACKET_ENGINE_ACCEPT_TIMEOUT_MS       = 5000;
 
 namespace ajn {
 
+
 /**
  * Name of transport used in transport specs.
  */
@@ -69,7 +70,7 @@ const char* DaemonICETransport::TransportName = "ice";
  * An endpoint class to handle the details of authenticating a connection in a
  * way that avoids denial of service attacks.
  */
-class DaemonICEEndpoint : public RemoteEndpoint {
+class _DaemonICEEndpoint : public _RemoteEndpoint {
   public:
 
     /**
@@ -123,18 +124,18 @@ class DaemonICEEndpoint : public RemoteEndpoint {
         SIDE_PASSIVE         /**< This endpoint is the passive side of a connection */
     };
 
-    DaemonICEEndpoint(DaemonICETransport* transport,
-                      BusAttachment& bus,
-                      bool incoming,
-                      const String connectSpec,
-                      ICEPacketStream& icePktStream) :
-        RemoteEndpoint(bus, incoming, connectSpec, &m_stream, "ice"),
+    _DaemonICEEndpoint(DaemonICETransport* transport,
+                       BusAttachment& bus,
+                       bool incoming,
+                       const String connectSpec,
+                       ICEPacketStream& icePktStream) :
+        _RemoteEndpoint(bus, incoming, connectSpec, &m_stream, "ice"),
         m_transport(transport),
         m_sideState(SIDE_INITIALIZED),
         m_authState(AUTH_INITIALIZED),
         m_epState(EP_INITIALIZED),
         m_tStart(Timespec(0)),
-        m_authThread(this, transport),
+        m_authThread(this),
         m_icePktStream(icePktStream),
         m_stream(),
         m_wasSuddenDisconnect(!incoming),
@@ -142,15 +143,15 @@ class DaemonICEEndpoint : public RemoteEndpoint {
     {
     }
 
-    ~DaemonICEEndpoint()
+    ~_DaemonICEEndpoint()
     {
         if (m_isConnected) {
             /* Attempt graceful disconnect with other side if still connected */
             m_transport->m_packetEngine.Disconnect(m_stream);
         }
-
         /* Release the ICEPacketStream associated with this endpoint */
         m_transport->ReleaseICEPacketStream(m_icePktStream);
+
     }
 
     void SetStartTime(Timespec tStart) { m_tStart = tStart; }
@@ -207,7 +208,7 @@ class DaemonICEEndpoint : public RemoteEndpoint {
         m_epState = EP_DONE;
     }
 
-    void SetStream(const PacketEngineStream& stream) { m_stream = stream; RemoteEndpoint::SetStream(&m_stream); }
+    void SetStream(const PacketEngineStream& stream) { m_stream = stream; _RemoteEndpoint::SetStream(&m_stream); }
 
     bool IsSuddenDisconnect() { return m_wasSuddenDisconnect; }
     void SetSuddenDisconnect(bool val) { m_wasSuddenDisconnect = val; }
@@ -218,13 +219,13 @@ class DaemonICEEndpoint : public RemoteEndpoint {
         if (linkTimeout > 0) {
             uint32_t to = max(linkTimeout, ICE_LINK_TIMEOUT_MIN_LINK_TIMEOUT);
             to -= ICE_LINK_TIMEOUT_PROBE_RESPONSE_DELAY * ICE_LINK_TIMEOUT_PROBE_ATTEMPTS;
-            status = RemoteEndpoint::SetLinkTimeout(to, ICE_LINK_TIMEOUT_PROBE_RESPONSE_DELAY, ICE_LINK_TIMEOUT_PROBE_ATTEMPTS);
+            status = _RemoteEndpoint::SetLinkTimeout(to, ICE_LINK_TIMEOUT_PROBE_RESPONSE_DELAY, ICE_LINK_TIMEOUT_PROBE_ATTEMPTS);
             if ((status == ER_OK) && (to > 0)) {
                 linkTimeout = to + ICE_LINK_TIMEOUT_PROBE_RESPONSE_DELAY * ICE_LINK_TIMEOUT_PROBE_ATTEMPTS;
             }
 
         } else {
-            RemoteEndpoint::SetLinkTimeout(0, 0, 0);
+            _RemoteEndpoint::SetLinkTimeout(0, 0, 0);
         }
         return status;
     }
@@ -245,15 +246,15 @@ class DaemonICEEndpoint : public RemoteEndpoint {
 
     friend class DaemonICETransport;
 
-    QStatus PacketEngineConnect(const IPAddress& addr, uint16_t port);
+    QStatus PacketEngineConnect(const IPAddress& addr, uint16_t port, uint32_t timeout);
 
     class AuthThread : public qcc::Thread {
       public:
-        AuthThread(DaemonICEEndpoint* conn, DaemonICETransport* trans) : Thread("auth"), m_transport(trans) { }
+        AuthThread(_DaemonICEEndpoint* ep) : Thread("auth"), m_endpoint(ep) { }
       private:
         virtual qcc::ThreadReturn STDCALL Run(void* arg);
 
-        DaemonICETransport* m_transport;
+        _DaemonICEEndpoint* m_endpoint;
     };
 
     DaemonICETransport* m_transport;    /**< The server holding the connection */
@@ -270,7 +271,7 @@ class DaemonICEEndpoint : public RemoteEndpoint {
     QStatus m_packetEngineReturnStatus; /**< Status returned from PacketEngine */
 };
 
-QStatus DaemonICEEndpoint::Authenticate(void)
+QStatus _DaemonICEEndpoint::Authenticate(void)
 {
     QCC_DbgTrace(("DaemonICEEndpoint::Authenticate()"));
     /*
@@ -285,10 +286,9 @@ QStatus DaemonICEEndpoint::Authenticate(void)
     return status;
 }
 
-void DaemonICEEndpoint::AuthStop(void)
+void _DaemonICEEndpoint::AuthStop(void)
 {
     QCC_DbgTrace(("DaemonICEEndpoint::AuthStop()"));
-
     /*
      * Ask the auth thread to stop executing.  The only ways out of the thread
      * run function will set the state to either AUTH_SUCCEEDED or AUTH_FAILED.
@@ -302,10 +302,9 @@ void DaemonICEEndpoint::AuthStop(void)
     m_authThread.Stop();
 }
 
-void DaemonICEEndpoint::AuthJoin(void)
+void _DaemonICEEndpoint::AuthJoin(void)
 {
     QCC_DbgTrace(("DaemonICEEndpoint::AuthJoin()"));
-
     /*
      * Join the auth thread to stop executing.  All threads must be joined in
      * order to communicate their return status.  The auth thread is no exception.
@@ -315,16 +314,13 @@ void DaemonICEEndpoint::AuthJoin(void)
     m_authThread.Join();
 }
 
-void* DaemonICEEndpoint::AuthThread::Run(void* arg)
+void* _DaemonICEEndpoint::AuthThread::Run(void* arg)
 {
     QCC_DbgTrace(("DaemonICEEndpoint::AuthThread::Run()"));
 
-    DaemonICEEndpoint* conn = reinterpret_cast<DaemonICEEndpoint*>(arg);
-
-    conn->m_transport->EndpointListLock();
-    conn->m_authState = AUTH_AUTHENTICATING;
-    conn->m_transport->EndpointListUnlock();
-
+    m_endpoint->m_transport->EndpointListLock();
+    m_endpoint->m_authState = AUTH_AUTHENTICATING;
+    m_endpoint->m_transport->EndpointListUnlock();
     /*
      * We're running an authentication process here and we are cooperating with
      * the main server thread.  This thread is running in an object that is
@@ -371,7 +367,7 @@ void* DaemonICEEndpoint::AuthThread::Run(void* arg)
      * out-of-band capabilities, but is discarded here.  We do this here since
      * it involves a read that can block.
      */
-    QStatus status = conn->m_stream.PullBytes(&byte, 1, nbytes);
+    QStatus status = m_endpoint->m_stream.PullBytes(&byte, 1, nbytes);
     if ((status != ER_OK) || (nbytes != 1) || (byte != 0)) {
         QCC_LogError(status, ("Failed to read first byte from stream (byte=%x, nbytes=%d)", (int) byte, (int) nbytes));
 
@@ -391,21 +387,21 @@ void* DaemonICEEndpoint::AuthThread::Run(void* arg)
          * authentication thread) without being worried about blocking since the
          * next thing we do is exit.
          */
-        conn->m_transport->EndpointListLock();
-        conn->m_authState = AUTH_FAILED;
-        conn->m_transport->EndpointListUnlock();
-        conn->m_transport->wakeDaemonICETransportRun.SetEvent();
+        m_endpoint->m_transport->EndpointListLock();
+        m_endpoint->m_authState = AUTH_FAILED;
+        m_endpoint->m_transport->EndpointListUnlock();
+        m_endpoint->m_transport->wakeDaemonICETransportRun.SetEvent();
         return (void*)ER_FAIL;
     }
 
     /* Initialized the features for this endpoint */
-    conn->GetFeatures().isBusToBus = false;
-    conn->GetFeatures().handlePassing = false;
+    m_endpoint->GetFeatures().isBusToBus = false;
+    m_endpoint->GetFeatures().handlePassing = false;
 
     /* Run the actual connection authentication code. */
     qcc::String authName;
     qcc::String redirection;
-    status = conn->Establish("ANONYMOUS", authName, redirection);
+    status = m_endpoint->Establish("ANONYMOUS", authName, redirection);
     if (status != ER_OK) {
         QCC_LogError(status, ("Failed to establish Daemon ICE endpoint"));
 
@@ -425,10 +421,10 @@ void* DaemonICEEndpoint::AuthThread::Run(void* arg)
          * authentication thread) without being worried about blocking since the
          * next thing we do is exit.
          */
-        conn->m_transport->EndpointListLock();
-        conn->m_authState = AUTH_FAILED;
-        conn->m_transport->EndpointListUnlock();
-        conn->m_transport->wakeDaemonICETransportRun.SetEvent();
+        m_endpoint->m_transport->EndpointListLock();
+        m_endpoint->m_authState = AUTH_FAILED;
+        m_endpoint->m_transport->EndpointListUnlock();
+        m_endpoint->m_transport->wakeDaemonICETransportRun.SetEvent();
         return (void*)status;
     }
 
@@ -436,7 +432,8 @@ void* DaemonICEEndpoint::AuthThread::Run(void* arg)
      * Tell the transport that the authentication has succeeded and that it can
      * now bring the connection up.
      */
-    conn->m_transport->Authenticated(conn);
+    DaemonICEEndpoint iceEp = DaemonICEEndpoint::wrap(m_endpoint);
+    m_endpoint->m_transport->Authenticated(iceEp);
 
     /*
      * We are now done with the authentication process.  We have succeeded doing
@@ -454,18 +451,18 @@ void* DaemonICEEndpoint::AuthThread::Run(void* arg)
      * that we are exiting now and so it can Join() the authentication thread
      * without being worried about blocking since the next thing we do is exit.
      */
-    conn->m_transport->EndpointListLock();
-    conn->m_authState = AUTH_SUCCEEDED;
-    conn->m_transport->EndpointListUnlock();
+    m_endpoint->m_transport->EndpointListLock();
+    m_endpoint->m_authState = AUTH_SUCCEEDED;
+    m_endpoint->m_transport->EndpointListUnlock();
 
-    m_transport->wakeDaemonICETransportRun.SetEvent();
+    m_endpoint->m_transport->wakeDaemonICETransportRun.SetEvent();
 
     QCC_DbgTrace(("DaemonICEEndpoint::AuthThread::Run(): Returning"));
 
     return (void*)status;
 }
 
-QStatus DaemonICEEndpoint::PacketEngineConnect(const IPAddress& addr, uint16_t port)
+QStatus _DaemonICEEndpoint::PacketEngineConnect(const IPAddress& addr, uint16_t port, uint32_t timeout)
 {
     QCC_DbgTrace(("DaemonICEEndpoint::PacketEngineConnect()"));
 
@@ -476,14 +473,30 @@ QStatus DaemonICEEndpoint::PacketEngineConnect(const IPAddress& addr, uint16_t p
     /* Connect to dest */
     Event waitEvt;
     m_connectWaitEvent = &waitEvt;
-    status = m_transport->m_packetEngine.Connect(packDest, m_icePktStream, *m_transport, this);
+    DaemonICEEndpoint* ep = new DaemonICEEndpoint(DaemonICEEndpoint::wrap(this));
+    /* Pass a pointer to the managed endpoint as context, to ensure that the endpoint is not
+     * deleted before the PacketEndineConnectCB returns.
+     */
+    status = m_transport->m_packetEngine.Connect(packDest, m_icePktStream, *m_transport, ep);
     if (status != ER_OK) {
         QCC_LogError(status, ("%s: Failed PacketEngine::Connect()", __FUNCTION__));
         return status;
     }
 
-    status = Event::Wait(waitEvt);
-    if (status != ER_OK) {
+    vector<Event*> checkEvents, signaledEvents;
+
+    checkEvents.push_back(&((Thread::GetThread())->GetStopEvent()));
+    checkEvents.push_back(&waitEvt);
+
+    status = Event::Wait(checkEvents, signaledEvents, timeout);
+    if (ER_OK == status) {
+        for (vector<Event*>::iterator i = signaledEvents.begin(); i != signaledEvents.end(); ++i) {
+            if (*i == &((Thread::GetThread())->GetStopEvent())) {
+                status = ER_STOPPING_THREAD;
+                return status;
+            }
+        }
+    } else if (ER_TIMEOUT == status) {
         QCC_LogError(status, ("%s: Timed-out or failed wait on m_pktEngineConnectEvent", __FUNCTION__));
         return status;
     }
@@ -542,12 +555,8 @@ DaemonICETransport::~DaemonICETransport()
     vector<AllocateICESessionThread*>::iterator it = allocateICESessionThreads.begin();
     while (it != allocateICESessionThreads.end()) {
         (*it)->Stop();
+        (*it)->Join();
         ++it;
-    }
-    while (!allocateICESessionThreads.empty()) {
-        allocateICESessionThreadsLock.Unlock(MUTEX_CONTEXT);
-        qcc::Sleep(50);
-        allocateICESessionThreadsLock.Lock(MUTEX_CONTEXT);
     }
     allocateICESessionThreadsLock.Unlock(MUTEX_CONTEXT);
 
@@ -559,9 +568,16 @@ DaemonICETransport::~DaemonICETransport()
     m_dm = NULL;
 }
 
-void DaemonICETransport::Authenticated(DaemonICEEndpoint* conn)
+void DaemonICETransport::Authenticated(DaemonICEEndpoint& conn)
 {
     QCC_DbgTrace(("DaemonICETransport::Authenticated()"));
+
+    /*
+     * If the transport is stopping, dont start the Tx and RxThreads.
+     */
+    if (m_stopping == true) {
+        return;
+    }
 
     /*
      * If Authenticated() is being called, it is as a result of the
@@ -576,7 +592,7 @@ void DaemonICETransport::Authenticated(DaemonICEEndpoint* conn)
      */
     m_endpointListLock.Lock(MUTEX_CONTEXT);
 
-    set<DaemonICEEndpoint*>::iterator i = m_authList.find(conn);
+    set<DaemonICEEndpoint>::iterator i = m_authList.find(conn);
     assert(i != m_authList.end() && "DaemonICETransport::Authenticated(): Conn not on m_authList");
 
     /*
@@ -722,15 +738,6 @@ QStatus DaemonICETransport::Stop(void)
     m_stopping = true;
 
     /*
-     * Tell the Discovery Manager to stop calling us back if it's there (we may get
-     * called more than once in the chain of destruction) so the pointer is not
-     * required to be non-NULL.
-     */
-    if (m_dm) {
-        m_dm->SetCallback(NULL);
-    }
-
-    /*
      * Tell the DaemonICETransport Run thread to shut down through the thread
      * base class.
      */
@@ -757,15 +764,6 @@ QStatus DaemonICETransport::Stop(void)
      */
     if (m_dm) {
         m_dm->Stop();
-    }
-
-    /* Clear the PacketStreamMap */
-    ClearPacketStreamMap();
-
-    /* Stop the Packet Engine */
-    status = m_packetEngine.Stop();
-    if (status != ER_OK) {
-        QCC_LogError(status, ("%s: PacketEngine::Stop() failed", __FUNCTION__));
     }
 
     /* Stop the timer */
@@ -801,13 +799,10 @@ QStatus DaemonICETransport::Join(void)
         m_dm->Join();
     }
 
-    /* Join the Packet Engine */
-    status = m_packetEngine.Join();
-    if (status != ER_OK) {
-        QCC_LogError(status, ("%s: PacketEngine::Join() failed", __FUNCTION__));
-    }
-
     m_stopping = false;
+
+    /* Clear the PacketStreamMap */
+    ClearPacketStreamMap();
 
     return ER_OK;
 }
@@ -846,19 +841,21 @@ void DaemonICETransport::PacketEngineConnectCB(PacketEngine& engine,
         QCC_LogError(ER_BUS_TRANSPORT_NOT_STARTED, ("%s: DaemonICETransport not running or stopping; exiting", __FUNCTION__));
         return;
     }
-
-    DaemonICEEndpoint* ep = static_cast<DaemonICEEndpoint*>(context);
-    assert(ep->m_connectWaitEvent);
+    DaemonICEEndpoint* temp = static_cast<DaemonICEEndpoint*>(context);
+    assert((*temp)->m_connectWaitEvent);
 
     if (status == ER_OK) {
-        ep->SetStream(*stream);
-        ep->m_isConnected = true;
+        (*temp)->SetStream(*stream);
+        (*temp)->m_isConnected = true;
     } else {
-        QCC_LogError(status, ("%s(ep=%p) Connect to %s failed\n", __FUNCTION__, ep, m_packetEngine.ToString(ep->m_icePktStream, dest).c_str()));
+        QCC_LogError(status, ("%s(ep=%p) Connect to %s failed\n", __FUNCTION__, &(*temp), m_packetEngine.ToString((*temp)->m_icePktStream, dest).c_str()));
     }
 
-    ep->m_packetEngineReturnStatus = status;
-    ep->m_connectWaitEvent->SetEvent();
+    (*temp)->m_packetEngineReturnStatus = status;
+    (*temp)->m_connectWaitEvent->SetEvent();
+
+    /* The following delete causes the references on the managed endpoint to be decremented */
+    delete temp;
 }
 
 bool DaemonICETransport::PacketEngineAcceptCB(PacketEngine& engine, const PacketEngineStream& stream, const PacketDest& dest)
@@ -873,11 +870,12 @@ bool DaemonICETransport::PacketEngineAcceptCB(PacketEngine& engine, const Packet
     QStatus status = ER_FAIL;
 
     ICEPacketStream* icePktStream = static_cast<ICEPacketStream*>(engine.GetPacketStream(stream));
+    ICEPacketStreamInfo* pktStreamInfoPtr = NULL;
 
     /* Increment the ref count on this pktStream */
     if (icePktStream) {
         /* Make sure icePacketStream is still valid */
-        status = AcquireICEPacketStreamByPointer(icePktStream);
+        status = AcquireICEPacketStreamByPointer(icePktStream, &pktStreamInfoPtr);
         if (status == ER_OK) {
             /*
              * If there is an accept timeout alarm pending, then we don't want to increment the ref count
@@ -894,12 +892,21 @@ bool DaemonICETransport::PacketEngineAcceptCB(PacketEngine& engine, const Packet
     }
     if (icePktStream) {
         /* Create endpoint */
-        DaemonICEEndpoint* conn = new DaemonICEEndpoint(this, m_bus, true, "", *icePktStream);
+        DaemonICETransport* ptr = this;
+        static bool truthiness = true;
+        DaemonICEEndpoint conn = DaemonICEEndpoint(ptr, m_bus, truthiness, "", *icePktStream);
         conn->SetStream(stream);
         conn->SetPassive();
         Timespec tNow;
         GetTimeNow(&tNow);
         conn->SetStartTime(tNow);
+
+        /* We are going to add the endpoint corresponding to icePktStream to the m_authList. So delete the
+         * AllocateICESessionThread instance that setup this ICEPacketStream and also remove it from the
+         * allocateICESessionThreads list */
+        if (pktStreamInfoPtr->allocateICESessionThreadPtr) {
+            DeleteAllocateICESessionThread(pktStreamInfoPtr->allocateICESessionThreadPtr);
+        }
 
         /*
          * By putting the connection on the m_authList, we are
@@ -914,12 +921,24 @@ bool DaemonICETransport::PacketEngineAcceptCB(PacketEngine& engine, const Packet
         m_authList.insert(conn);
         m_endpointListLock.Unlock(MUTEX_CONTEXT);
 
+        /* Set the ICEPacketStream connection state to connected so that some other
+         * connect attempt may re-use this ICEPacketStream */
+        pktStreamMapLock.Lock(MUTEX_CONTEXT);
+        if (!pktStreamInfoPtr->IsConnected()) {
+            pktStreamInfoPtr->SetConnected();
+        }
+        pktStreamMapLock.Unlock(MUTEX_CONTEXT);
+
         status = conn->Authenticate();
         if (status != ER_OK) {
             /* We dont need to do any failed endpoint clean-up here because the ManageEndpoints which
              * is scheduled periodically will take care of cleaning up the endpoint for which authentication
              * failed.*/
             QCC_LogError(status, ("%s: Authentication failed for endpoint", __FUNCTION__));
+
+            /* If there was an issue, wake up the DaemonICETransport::Run() thread
+             * so that ManageEndpoints() can clean-up the endpoint */
+            wakeDaemonICETransportRun.SetEvent();
         }
     }
 
@@ -942,10 +961,11 @@ void DaemonICETransport::PacketEngineDisconnectCB(PacketEngine& engine, const Pa
     /* Find endpoint that uses stream and stop it */
     m_endpointListLock.Lock(MUTEX_CONTEXT);
     bool foundEp = false;
-    set<DaemonICEEndpoint*>::iterator it = m_endpointList.begin();
+    set<DaemonICEEndpoint>::iterator it = m_endpointList.begin();
     while (it != m_endpointList.end()) {
-        if ((*it)->m_stream == stream) {
-            (*it)->Stop();
+        DaemonICEEndpoint ep = *it;
+        if (ep->m_stream == stream) {
+            ep->Stop();
             foundEp = true;
             break;
         }
@@ -958,14 +978,22 @@ void DaemonICETransport::PacketEngineDisconnectCB(PacketEngine& engine, const Pa
     if (!foundEp) {
         it = m_authList.begin();
         while (it != m_authList.end()) {
-            if ((*it)->m_stream == stream) {
-                (*it)->AuthStop();
+            DaemonICEEndpoint ep = *it;
+            if (ep->m_stream == stream) {
+                ep->AuthStop();
+                foundEp = true;
                 break;
             }
             ++it;
         }
     }
     m_endpointListLock.Unlock();
+
+    if (foundEp) {
+        /* If we found an endpoint using the PacketEngineStream, wake up the DaemonICETransport::Run() thread
+         * so that ManageEndpoints() can clean-up the endpoint that we just stopped */
+        wakeDaemonICETransportRun.SetEvent();
+    }
 }
 
 void DaemonICETransport::SendSTUNKeepAliveAndTURNRefreshRequest(ICEPacketStream& icePktStream)
@@ -1010,7 +1038,7 @@ void DaemonICETransport::SendSTUNKeepAliveAndTURNRefreshRequest(ICEPacketStream&
     }
 }
 
-void DaemonICETransport::EndpointExit(RemoteEndpoint* ep)
+void DaemonICETransport::EndpointExit(RemoteEndpoint& ep)
 {
     /*
      * This is a callback driven from the remote endpoint thread exit function.
@@ -1026,8 +1054,7 @@ void DaemonICETransport::EndpointExit(RemoteEndpoint* ep)
      */
     QCC_DbgTrace(("DaemonICETransport::EndpointExit()"));
 
-    DaemonICEEndpoint* tep = static_cast<DaemonICEEndpoint*>(ep);
-    assert(tep);
+    DaemonICEEndpoint tep = DaemonICEEndpoint::cast(ep);
 
     /*
      * The endpoint can exit if it was asked to by us in response to a Disconnect()
@@ -1060,11 +1087,32 @@ ThreadReturn STDCALL DaemonICETransport::AllocateICESessionThread::Run(void* arg
 
     QStatus status = ER_FAIL;
 
+    uint64_t timeout = InitialICEConnectTimeout();
+
     /*Figure out the ICE Address Candidates*/
     ICESessionListenerImpl iceListener;
+    PeerCandidateListenerImpl peerCandidateListener;
     ICESession* iceSession = NULL;
 
     assert(transportObj->m_dm);
+
+    /*
+     * We only want to allow this call to proceed if we have a running
+     * DaemonICETransport thread that isn't in the process of shutting down.
+     * We use the thread response from IsRunning to give us an idea of what our
+     * Run thread is doing.  See the comment in Start() for details
+     * about what IsRunning actually means, which might be subtly different from
+     * your intuition.
+     *
+     * If we see IsRunning(), the thread might actually have gotten a Stop(),
+     * but has not yet exited its Run routine and become STOPPING.  To plug this
+     * hole, we need to check IsRunning() and also m_stopping, which is set in
+     * our Stop() method.
+     */
+    if (transportObj->IsRunning() == false || transportObj->m_stopping == true) {
+        QCC_LogError(ER_BUS_TRANSPORT_NOT_STARTED, ("DaemonICETransport::AllocateICESessionThread::Run(): DaemonICETransport not running or stopping; exiting"));
+        return 0;
+    }
 
     STUNServerInfo stunInfo;
 
@@ -1086,11 +1134,15 @@ ThreadReturn STDCALL DaemonICETransport::AllocateICESessionThread::Run(void* arg
     /* Ensure that the TURN user and pwd tokens have not expired. If they have, then get new tokens from the
      * Rendezvous Server */
     if (!transportObj->CheckTURNTokenExpiry(stunInfo)) {
-        status = transportObj->GetNewTokensFromServer(false, stunInfo, clientGUID);
+        if (IsICEConnectTimedOut(timeout)) {
+            status = ER_TIMEOUT;
+            QCC_LogError(status, ("%s: ICE connect timed out", __FUNCTION__));
+        } else {
+            status = transportObj->GetNewTokensFromServer(false, stunInfo, clientGUID, ICEConnectTimeout(timeout));
+        }
 
         if (status != ER_OK) {
-            QCC_LogError(status, ("DaemonICETransport::AllocateICESessionThread::Run(): Unable to retrieve new "
-                                  "tokens from the Rendezvous Server"));
+            QCC_LogError(status, ("DaemonICETransport::AllocateICESessionThread::Run(): Unable to retrieve new tokens from the Rendezvous Server"));
             return 0;
         }
     }
@@ -1105,196 +1157,237 @@ ThreadReturn STDCALL DaemonICETransport::AllocateICESessionThread::Run(void* arg
     if (status != ER_OK) {
         QCC_LogError(status, ("DaemonICETransport::AllocateICESessionThread::Run(): AllocateSession failed"));
     } else {
-        status = iceListener.Wait();
-
-        if (ER_OK != status) {
-            if (status == ER_TIMEOUT) {
-                QCC_LogError(status, ("DaemonICETransport::AllocateICESessionThread::Run(): Timed out waiting for ICE Listener change notification"));
-            } else {
-                QCC_LogError(status, ("DaemonICETransport::AllocateICESessionThread::Run(): Error waiting for ICE Listener change notification"));
-            }
-        } else if (iceListener.GetState() != ICESession::ICECandidatesGathered) {
-            status = ER_FAIL;
-            QCC_LogError(status, ("DaemonICETransport::AllocateICESessionThread::Run(): Unexpected ICE listener state %d. Expected %d",
-                                  iceListener.GetState(),
-                                  ICESession::ICECandidatesGathered));
+        if (IsICEConnectTimedOut(timeout)) {
+            status = ER_TIMEOUT;
+            QCC_LogError(status, ("%s: ICE connect timed out", __FUNCTION__));
         } else {
+            status = iceListener.Wait(ICEConnectTimeout(timeout));
 
-            if (iceSession) {
-                list<ICECandidates> candidates;
-                String ufrag, pwd;
+            if (ER_OK != status) {
+                if (status == ER_TIMEOUT) {
+                    QCC_LogError(status, ("DaemonICETransport::AllocateICESessionThread::Run(): Timed out waiting for ICE Listener change notification"));
+                } else if (status == ER_STOPPING_THREAD) {
+                    QCC_LogError(status, ("DaemonICETransport::AllocateICESessionThread::Run(): Thread is stopping"));
+                } else {
+                    QCC_LogError(status, ("DaemonICETransport::AllocateICESessionThread::Run(): Error waiting for ICE Listener change notification"));
+                }
+            } else if (iceListener.GetState() != ICESession::ICECandidatesGathered) {
+                status = ER_FAIL;
+                QCC_LogError(status, ("DaemonICETransport::AllocateICESessionThread::Run(): Unexpected ICE listener state %d. Expected %d",
+                                      iceListener.GetState(),
+                                      ICESession::ICECandidatesGathered));
+            } else {
 
-                /* Get the local ICE candidates */
-                status = iceSession->GetLocalICECandidates(candidates, ufrag, pwd);
-                QCC_DbgPrintf(("GetLocalICECandidates returned ufrag=%s, pwd=%s", ufrag.c_str(), pwd.c_str()));
+                if (iceSession) {
+                    list<ICECandidates> candidates;
+                    String ufrag, pwd;
 
-                if (ER_OK == status) {
-                    /* Check that the candidates list is not empty before attempting to send it to the Server */
-                    if (!candidates.empty()) {
-                        /* Send candidates to the server */
-                        QCC_DbgPrintf(("DaemonICETransport::AllocateICESessionThread::Run(): Service sending candidates to Peer"));
+                    /* Get the local ICE candidates */
+                    status = iceSession->GetLocalICECandidates(candidates, ufrag, pwd);
+                    QCC_DbgPrintf(("GetLocalICECandidates returned ufrag=%s, pwd=%s", ufrag.c_str(), pwd.c_str()));
 
-                        PeerCandidateListenerImpl peerCandidateListener;
-                        entry.SetServiceInfo(candidates, ufrag, pwd, &peerCandidateListener);
+                    if (ER_OK == status) {
+                        /* Check that the candidates list is not empty before attempting to send it to the Server */
+                        if (!candidates.empty()) {
+                            /* Send candidates to the server */
+                            QCC_DbgPrintf(("DaemonICETransport::AllocateICESessionThread::Run(): Service sending candidates to Peer"));
 
-                        /* Send the ICE Address Candidates to the client */
-                        status = (transportObj->m_dm)->QueueICEAddressCandidatesMessage(false, std::pair<String, DiscoveryManager::SessionEntry>(clientGUID, entry));
+                            entry.SetServiceInfo(candidates, ufrag, pwd, &peerCandidateListener);
 
-                        if (status == ER_OK) {
-                            /*
-                             * We already have the Client's candidates in the DiscoveryManager. But
-                             * Wait for the service candidates to be delivered to the client before triggering the ICE Checks
-                             */
-                            status = peerCandidateListener.Wait();
-                            if (status != ER_OK && status != ER_TIMEOUT) {
+                            /* Send the ICE Address Candidates to the client */
+                            status = (transportObj->m_dm)->QueueICEAddressCandidatesMessage(false, std::pair<String, DiscoveryManager::SessionEntry>(clientGUID, entry));
 
-                                QCC_LogError(status, ("DaemonICETransport::AllocateICESessionThread::Run(): peerCandidateListener.Wait(): Failed"));
+                            if (status == ER_OK) {
+                                if (IsICEConnectTimedOut(timeout)) {
+                                    status = ER_TIMEOUT;
+                                    QCC_LogError(status, ("%s: ICE connect timed out", __FUNCTION__));
+                                } else {
+                                    /*
+                                     * We already have the Client's candidates in the DiscoveryManager. But
+                                     * Wait for the service candidates to be delivered to the client before triggering the ICE Checks
+                                     */
+                                    status = peerCandidateListener.Wait(ICEConnectTimeout(timeout));
+                                    if (status != ER_OK && status != ER_TIMEOUT && status != ER_STOPPING_THREAD) {
 
-                            } else {
+                                        QCC_LogError(status, ("DaemonICETransport::AllocateICESessionThread::Run(): peerCandidateListener.Wait(): Failed"));
 
-                                if (status == ER_OK) {
-                                    list<ICECandidates> peerCandidates;
-                                    String ice_frag;
-                                    String ice_pwd;
-
-                                    peerCandidateListener.GetPeerCandiates(peerCandidates, ice_frag, ice_pwd);
-
-                                    /* Start the ICE checks only if the remote candidate list is not empty */
-                                    if (!peerCandidates.empty()) {
-                                        QCC_DbgPrintf(("DaemonICETransport::AllocateICESessionThread::Run(): StartChecks(peer_frag=%s, peer_pwd=%s)", ice_frag.c_str(), ice_pwd.c_str()));
-
-                                        /*Start the ICE Checks*/
-                                        status = iceSession->StartChecks(peerCandidates, ice_frag, ice_pwd);
-
-                                        QCC_DbgPrintf(("DaemonICETransport::AllocateICESessionThread::Run(): StartChecks status(0x%x)\n", status));
+                                    } else {
 
                                         if (status == ER_OK) {
-                                            /* Wait for ICE to change to final state */
+                                            list<ICECandidates> peerCandidates;
+                                            String ice_frag;
+                                            String ice_pwd;
 
-                                            QCC_DbgPrintf(("DaemonICETransport::AllocateICESessionThread::Run(): Wait for ICE Checks to complete\n"));
-                                            /* Wait for the ICE Checks to complete */
-                                            status = iceListener.Wait();
+                                            peerCandidateListener.GetPeerCandiates(peerCandidates, ice_frag, ice_pwd);
 
-                                            if (ER_OK == status) {
-                                                QCC_DbgPrintf(("DaemonICETransport::AllocateICESessionThread::Run(): ICE Checks complete\n"));
+                                            /* Start the ICE checks only if the remote candidate list is not empty */
+                                            if (!peerCandidates.empty()) {
+                                                QCC_DbgPrintf(("DaemonICETransport::AllocateICESessionThread::Run(): StartChecks(peer_frag=%s, peer_pwd=%s)", ice_frag.c_str(), ice_pwd.c_str()));
 
-                                                ICESession::ICESessionState state = iceListener.GetState();
+                                                /*Start the ICE Checks*/
+                                                status = iceSession->StartChecks(peerCandidates, ice_frag, ice_pwd);
 
-                                                QCC_DbgPrintf(("DaemonICETransport::AllocateICESessionThread::Run(): iceListener.GetState(0x%x)\n", state));
+                                                QCC_DbgPrintf(("DaemonICETransport::AllocateICESessionThread::Run(): StartChecks status(0x%x)\n", status));
 
-                                                if (ICESession::ICEChecksSucceeded == state) {
-                                                    QCC_DbgPrintf(("DaemonICETransport::AllocateICESessionThread::Run(): ICE Checks Succeeded\n"));
+                                                if (status == ER_OK) {
+                                                    if (IsICEConnectTimedOut(timeout)) {
+                                                        status = ER_TIMEOUT;
+                                                        QCC_LogError(status, ("%s: ICE connect timed out", __FUNCTION__));
+                                                    } else {
+                                                        /* Wait for ICE to change to final state */
+                                                        QCC_DbgPrintf(("DaemonICETransport::AllocateICESessionThread::Run(): Wait for ICE Checks to complete\n"));
+                                                        /* Wait for the ICE Checks to complete */
+                                                        status = iceListener.Wait(ICEConnectTimeout(timeout));
 
-                                                    /*Make note of the selected candidate pair*/
-                                                    vector<ICECandidatePair*> selectedCandidatePairList;
-                                                    iceSession->GetSelectedCandidatePairList(selectedCandidatePairList);
+                                                        if (ER_OK == status) {
+                                                            QCC_DbgPrintf(("DaemonICETransport::AllocateICESessionThread::Run(): ICE Checks complete\n"));
 
-                                                    if (selectedCandidatePairList.size() > 0) {
+                                                            ICESession::ICESessionState state = iceListener.GetState();
 
-                                                        StunActivity* stunActivityPtr = selectedCandidatePairList[0]->local->GetStunActivity();
-                                                        String remoteAddr = (stunActivityPtr->stun->GetRemoteAddr()).ToString();
-                                                        String remotePort = U32ToString((uint32_t)(stunActivityPtr->stun->GetRemotePort()));
-                                                        String connectSpec = "ice:guid=" + clientGUID;
+                                                            QCC_DbgPrintf(("DaemonICETransport::AllocateICESessionThread::Run(): iceListener.GetState(0x%x)\n", state));
 
-                                                        /* Wait for a while to let ICE settle down */
-                                                        // @@ JP THIS NEEDS WORK
-                                                        qcc::Sleep(2000);
+                                                            if (ICESession::ICEChecksSucceeded == state) {
+                                                                QCC_DbgPrintf(("DaemonICETransport::AllocateICESessionThread::Run(): ICE Checks Succeeded\n"));
 
-                                                        /* Disable listener threads */
-                                                        for (size_t i = 0; i < selectedCandidatePairList.size(); ++i) {
-                                                            stunActivityPtr->candidate->StopCheckListener();
-                                                        }
+                                                                /*Make note of the selected candidate pair*/
+                                                                vector<ICECandidatePair*> selectedCandidatePairList;
+                                                                iceSession->GetSelectedCandidatePairList(selectedCandidatePairList);
 
-                                                        /* Make sure we still need this new ICE connection */
-                                                        transportObj->pktStreamMapLock.Lock(MUTEX_CONTEXT);
+                                                                if (selectedCandidatePairList.size() > 0) {
 
-                                                        /* Wrap ICE session FD in a new ICEPacketStream */
-                                                        ICEPacketStream pks(*iceSession, *stunActivityPtr->stun, *selectedCandidatePairList[0]);
-                                                        multimap<String, pair<ICEPacketStream, uint32_t> >::iterator sit =
-                                                            transportObj->pktStreamMap.insert(pair<String, pair<ICEPacketStream, uint32_t> >(connectSpec, pair<ICEPacketStream, uint32_t>(pks, 1)));
-                                                        pktStream = &(sit->second.first);
+                                                                    StunActivity* stunActivityPtr = selectedCandidatePairList[0]->local->GetStunActivity();
+                                                                    String remoteAddr = (stunActivityPtr->stun->GetRemoteAddr()).ToString();
+                                                                    String remotePort = U32ToString((uint32_t)(stunActivityPtr->stun->GetRemotePort()));
+                                                                    String connectSpec = "ice:guid=" + clientGUID;
 
-                                                        /* Start ICEPacketStream */
-                                                        status = pktStream->Start();
+                                                                    /* Wait for a while to let ICE settle down */
+                                                                    // @@ JP THIS NEEDS WORK
+                                                                    qcc::Sleep(2000);
 
-                                                        /* Stop the STUN RxThread and claim its file descriptor as our own */
-                                                        stunActivityPtr->stun->ReleaseFD();
+                                                                    /* Disable listener threads */
+                                                                    for (size_t i = 0; i < selectedCandidatePairList.size(); ++i) {
+                                                                        stunActivityPtr->candidate->StopCheckListener();
+                                                                    }
 
-                                                        /* Deallocate the iceSession. This must be done BEFORE the packetEngine starts using stun's fd */
-                                                        if (iceSession) {
-                                                            transportObj->m_iceManager.DeallocateSession(iceSession);
-                                                            iceSession = NULL;
-                                                        }
-                                                        (transportObj->m_dm)->RemoveSessionDetailFromMap(false, std::pair<String, DiscoveryManager::SessionEntry>(clientGUID, entry));
+                                                                    /* Make sure we still need this new ICE connection */
+                                                                    transportObj->pktStreamMapLock.Lock(MUTEX_CONTEXT);
 
-                                                        /* Make the packetEngine listen on icePktStream */
-                                                        if (status == ER_OK) {
-                                                            status = transportObj->m_packetEngine.AddPacketStream(*pktStream, *transportObj);
-                                                        }
+                                                                    /* Wrap ICE session FD in a new ICEPacketStream */
+                                                                    ICEPacketStream pks(*iceSession, *stunActivityPtr->stun, *selectedCandidatePairList[0]);
+                                                                    ICEPacketStreamInfo pktStreamInfo(1, ICE_PACKET_STREAM_CONNECTING, reinterpret_cast<AllocateICESessionThread*>(Thread::GetThread()));
+                                                                    PacketStreamMap::iterator sit = transportObj->pktStreamMap.insert(std::make_pair(connectSpec, std::make_pair(pks, pktStreamInfo)));
+                                                                    pktStream = &(sit->second.first);
+                                                                    ICEPacketStreamInfo* pktStreamInfoPtr = &(sit->second.second);
 
-                                                        /*
-                                                         * Set an alarm to guard against the client-side successfully creating an ICE session
-                                                         * and then not following through with a PacketEngine connect.
-                                                         */
-                                                        if (status == ER_OK) {
-                                                            uint32_t zero = 0;
-                                                            AlarmContext* ctx = new AlarmContext(pktStream);
-                                                            pktStream->SetTimeoutAlarm(Alarm(PACKET_ENGINE_ACCEPT_TIMEOUT_MS, transportObj, ctx, zero));
-                                                            status = transportObj->daemonICETransportTimer.AddAlarm(pktStream->GetTimeoutAlarm());
-                                                        }
+                                                                    /* Start ICEPacketStream */
+                                                                    pktStream->Start();
 
-                                                        if (status == ER_OK) {
-                                                            /* If we are using the local and remote host candidate, we need not send
-                                                             * NAT keepalives or TURN refreshes */
-                                                            if ((!pktStream->IsLocalHost()) || (!pktStream->IsRemoteHost())) {
-                                                                /* Arm the keep-alive/TURN refresh timer (immediate fire) */
-                                                                uint32_t zero = 0;
-                                                                AlarmContext* ctx = new AlarmContext(pktStream);
-                                                                transportObj->daemonICETransportTimer.AddAlarm(Alarm(zero, transportObj, ctx, zero));
+                                                                    /* Stop the STUN RxThread and claim its file descriptor as our own */
+                                                                    stunActivityPtr->stun->ReleaseFD();
+
+                                                                    /* Deallocate the iceSession. This must be done BEFORE the packetEngine starts using stun's fd */
+                                                                    if (iceSession) {
+                                                                        transportObj->m_iceManager.DeallocateSession(iceSession);
+                                                                        iceSession = NULL;
+                                                                    }
+                                                                    (transportObj->m_dm)->RemoveSessionDetailFromMap(false, std::pair<String, DiscoveryManager::SessionEntry>(clientGUID, entry));
+
+                                                                    /* Make the packetEngine listen on icePktStream */
+                                                                    status = transportObj->m_packetEngine.AddPacketStream(*pktStream, *transportObj);
+
+                                                                    if (status == ER_OK) {
+                                                                        /*
+                                                                         * Set an alarm to guard against the client-side successfully creating an ICE session
+                                                                         * and then not following through with a PacketEngine connect.
+                                                                         */
+                                                                        uint32_t zero = 0;
+                                                                        AlarmContext* ctx = new AlarmContext(pktStream);
+                                                                        pktStream->SetTimeoutAlarm(Alarm(PACKET_ENGINE_ACCEPT_TIMEOUT_MS, transportObj, ctx, zero));
+                                                                        status = transportObj->daemonICETransportTimer.AddAlarm(pktStream->GetTimeoutAlarm());
+
+                                                                        if (status == ER_OK) {
+                                                                            /* If we are using the local and remote host candidate, we need not send
+                                                                             * NAT keepalives or TURN refreshes */
+                                                                            if ((!pktStream->IsLocalHost()) || (!pktStream->IsRemoteHost())) {
+                                                                                /* Arm the keep-alive/TURN refresh timer (immediate fire) */
+                                                                                uint32_t zero = 0;
+                                                                                AlarmContext* ctx = new AlarmContext(pktStream);
+                                                                                status = transportObj->daemonICETransportTimer.AddAlarm(Alarm(zero, transportObj, ctx, zero));
+
+                                                                                if (status == ER_OK) {
+                                                                                    QCC_DbgPrintf(("%s: Successfully added the NAT keep alive alarm to daemonICETransportTimer", __FUNCTION__));
+                                                                                } else {
+                                                                                    /* We need not remove the PacketEngine Accept Timeout alarm from daemonICETransportTimer. It will get
+                                                                                     * cleared in the AlarmTriggered() whenever it fires */
+                                                                                    QCC_LogError(status, ("%s: Adding the NAT keep alive alarm to daemonICETransportTimer failed", __FUNCTION__));
+                                                                                }
+                                                                            }
+                                                                        } else {
+                                                                            QCC_LogError(status, ("%s: Adding the PacketEngine Accept Timeout alarm to daemonICETransportTimer failed", __FUNCTION__));
+                                                                        }
+                                                                    } else {
+                                                                        QCC_LogError(status, ("%s: Adding the ICEPacketStream to PacketEngine failed", __FUNCTION__));
+                                                                    }
+
+                                                                    if ((status == ER_OK) && (IsICEConnectTimedOut(timeout))) {
+                                                                        status = ER_TIMEOUT;
+                                                                        QCC_LogError(status, ("%s: ICE connect timed out", __FUNCTION__));
+                                                                    }
+
+                                                                    if (status != ER_OK) {
+                                                                        /* Set the ICEPacketStream state to disconnecting so that no other
+                                                                         * connect attempt tries to re-use this ICEPacketStream */
+                                                                        pktStreamInfoPtr->SetDisconnecting();
+                                                                        transportObj->pktStreamMapLock.Unlock(MUTEX_CONTEXT);
+                                                                        transportObj->ReleaseICEPacketStream(*pktStream);
+                                                                        transportObj->pktStreamMapLock.Lock(MUTEX_CONTEXT);
+                                                                    }
+
+                                                                    transportObj->pktStreamMapLock.Unlock(MUTEX_CONTEXT);
+                                                                } else {
+                                                                    status = ER_FAIL;
+                                                                    QCC_LogError(status, ("DaemonICETransport::AllocateICESessionThread::Run():No successful candidates gathered"));
+                                                                }
+                                                            } else if (ICESession::ICEChecksRunning != state) {
+                                                                status = ER_FAIL;
+                                                                QCC_LogError(status, ("DaemonICETransport::AllocateICESessionThread::Run():ICE Listener reported non-successful completion (%d)", state));
                                                             }
                                                         } else {
-                                                            transportObj->ReleaseICEPacketStream(*pktStream);
-                                                            QCC_LogError(status, ("ICEPacketStream.Start or AddPacketStream failed"));
+                                                            if (status == ER_TIMEOUT) {
+                                                                QCC_LogError(status, ("DaemonICETransport::AllocateICESessionThread::Run(): Timed out waiting for StartChecks to complete"));
+                                                            } else if (status == ER_STOPPING_THREAD) {
+                                                                QCC_LogError(status, ("DaemonICETransport::AllocateICESessionThread::Run(): Thread is stopping"));
+                                                            } else {
+                                                                QCC_LogError(status, ("DaemonICETransport::AllocateICESessionThread::Run(): Wait for StartChecks failed"));
+                                                            }
                                                         }
-
-                                                        transportObj->pktStreamMapLock.Unlock(MUTEX_CONTEXT);
-                                                    } else {
-                                                        status = ER_FAIL;
-                                                        QCC_LogError(status, ("DaemonICETransport::AllocateICESessionThread::Run():No successful candidates gathered"));
                                                     }
-                                                } else if (ICESession::ICEChecksRunning != state) {
-                                                    status = ER_FAIL;
-                                                    QCC_LogError(status, ("DaemonICETransport::AllocateICESessionThread::Run():ICE Listener reported non-successful completion (%d)", state));
+                                                } else {
+                                                    QCC_LogError(status, ("DaemonICETransport::AllocateICESessionThread::Run(): Unable to start the ICE Checks"));
                                                 }
                                             } else {
-                                                if (status == ER_TIMEOUT) {
-                                                    QCC_LogError(status, ("DaemonICETransport::AllocateICESessionThread::Run(): Timed out waiting for StartChecks to complete"));
-                                                } else {
-                                                    QCC_LogError(status, ("DaemonICETransport::AllocateICESessionThread::Run(): Wait for StartChecks failed"));
-                                                }
+                                                status = ER_FAIL;
+                                                QCC_LogError(status, ("DaemonICETransport::AllocateICESessionThread::Run(): Not starting the ICE checks: Peer candidates list is empty"));
                                             }
+                                        } else if (status == ER_STOPPING_THREAD) {
+                                            QCC_LogError(status, ("DaemonICETransport::AllocateICESessionThread::Run(): Thread stopping"));
                                         } else {
-                                            QCC_LogError(status, ("DaemonICETransport::AllocateICESessionThread::Run(): Unable to start the ICE Checks"));
+                                            QCC_LogError(status, ("DaemonICETransport::AllocateICESessionThread::Run(): Timed out waiting for the delivery of the Address Candidates to the peer"));
                                         }
-                                    } else {
-                                        status = ER_FAIL;
-                                        QCC_LogError(status, ("DaemonICETransport::AllocateICESessionThread::Run(): Not starting the ICE checks: Peer candidates list is empty"));
                                     }
-                                } else {
-                                    QCC_LogError(status, ("DaemonICETransport::AllocateICESessionThread::Run(): Timed out waiting for the delivery of the Address Candidates to the peer"));
                                 }
+                            } else {
+                                QCC_LogError(status, ("DaemonICETransport::AllocateICESessionThread::Run(): QueueICEAddressCandidatesMessage failed"));
                             }
                         } else {
-                            QCC_LogError(status, ("DaemonICETransport::AllocateICESessionThread::Run(): QueueICEAddressCandidatesMessage failed"));
+                            QCC_LogError(status, ("DaemonICETransport::AllocateICESessionThread::Run(): Local ICE candidates list is empty"));
                         }
                     } else {
-                        QCC_LogError(status, ("DaemonICETransport::AllocateICESessionThread::Run(): Local ICE candidates list is empty"));
+                        QCC_LogError(status, ("DaemonICETransport::AllocateICESessionThread::Run(): GetLocalICECandidates failed"));
                     }
                 } else {
-                    QCC_LogError(status, ("DaemonICETransport::AllocateICESessionThread::Run(): GetLocalICECandidates failed"));
+                    QCC_LogError(status, ("DaemonICETransport::AllocateICESessionThread::Run(): iceSession is NULL"));
                 }
-            } else {
-                QCC_LogError(status, ("DaemonICETransport::AllocateICESessionThread::Run(): iceSession is NULL"));
             }
         }
     }
@@ -1311,23 +1404,42 @@ ThreadReturn STDCALL DaemonICETransport::AllocateICESessionThread::Run(void* arg
 
 void DaemonICETransport::AllocateICESessionThread::ThreadExit(Thread* thread)
 {
-    transportObj->allocateICESessionThreadsLock.Lock(MUTEX_CONTEXT);
-    vector<AllocateICESessionThread*>::iterator it = transportObj->allocateICESessionThreads.begin();
+    /* Though this instance of AllocateICESessionThread is dead at this point,
+     * we do not delete it from the allocateICESessionThreads list because we use
+     * the number of entries in allocateICESessionThreads as an indicator of the
+     * total number of active incoming ICE connect requests. We will delete the
+     * entry corresponding to this instance of the AllocateICESessionThread from
+     * the allocateICESessionThreads list once we have added the endpoint corresponding
+     * to this instance of AllocateICESessionThread to the m_authList or when the
+     * PacketEngineAccept wait times out for the ICEPacketStream setup by this
+     * AllocateICESessionThread */
+    QCC_DbgPrintf(("%s: Exiting AllocateICESessionThread %p", __FUNCTION__, thread));
+}
+
+void DaemonICETransport::DeleteAllocateICESessionThread(Thread* threadPtr)
+{
+    allocateICESessionThreadsLock.Lock(MUTEX_CONTEXT);
+    vector<AllocateICESessionThread*>::iterator it = allocateICESessionThreads.begin();
     AllocateICESessionThread* deleteMe = NULL;
-    while (it != transportObj->allocateICESessionThreads.end()) {
-        if (*it == thread) {
+    while (it != allocateICESessionThreads.end()) {
+        if (*it == threadPtr) {
             deleteMe = *it;
-            transportObj->allocateICESessionThreads.erase(it++);
+            allocateICESessionThreads.erase(it++);
             break;
         } else {
             ++it;
         }
     }
-    transportObj->allocateICESessionThreadsLock.Unlock(MUTEX_CONTEXT);
+    allocateICESessionThreadsLock.Unlock(MUTEX_CONTEXT);
     if (deleteMe) {
+        /* Just in case we ended-up getting to this point before the AllocateICESessionThread exited, wait for
+         * it to exit by calling Stop() and Join() */
+        deleteMe->Stop();
+        deleteMe->Join();
         delete deleteMe;
+        QCC_DbgPrintf(("%s: Deleted AllocateICESessionThread %p", __FUNCTION__, threadPtr));
     } else {
-        QCC_LogError(ER_FAIL, ("Internal error: AllocateICESessionThread not found on list"));
+        QCC_LogError(ER_FAIL, ("%s: AllocateICESessionThread %p not found on list", __FUNCTION__, threadPtr));
     }
 }
 
@@ -1341,12 +1453,13 @@ void DaemonICETransport::ManageEndpoints(Timespec tTimeout)
      * any that are no longer running or are taking too long to authenticate
      * (we assume a denial of service attack in this case).
      */
-    set<DaemonICEEndpoint*>::iterator i = m_authList.begin();
+    set<DaemonICEEndpoint>::iterator i = m_authList.begin();
+    set<DaemonICEEndpoint> toDelete;
     while (i != m_authList.end()) {
-        DaemonICEEndpoint* ep = *i;
-        DaemonICEEndpoint::AuthState authState = ep->GetAuthState();
+        DaemonICEEndpoint ep = *i;
+        _DaemonICEEndpoint::AuthState authState = ep->GetAuthState();
 
-        if (authState == DaemonICEEndpoint::AUTH_FAILED) {
+        if (authState == _DaemonICEEndpoint::AUTH_FAILED) {
             /*
              * The endpoint has failed authentication and the auth thread is
              * gone or is going away.  Since it has failed there is no way this
@@ -1357,8 +1470,9 @@ void DaemonICETransport::ManageEndpoints(Timespec tTimeout)
             m_authList.erase(i);
             m_endpointListLock.Unlock(MUTEX_CONTEXT);
             ep->AuthJoin();
-            delete ep;
+            toDelete.insert(ep);
             m_endpointListLock.Lock(MUTEX_CONTEXT);
+
             i = m_authList.upper_bound(ep);
             continue;
         }
@@ -1390,13 +1504,14 @@ void DaemonICETransport::ManageEndpoints(Timespec tTimeout)
      * authentication threads that have successfully completed.
      */
     i = m_endpointList.begin();
+
     while (i != m_endpointList.end()) {
-        DaemonICEEndpoint* ep = *i;
 
-        DaemonICEEndpoint::AuthState authState = ep->GetAuthState();
-        DaemonICEEndpoint::EndpointState endpointState = ep->GetEpState();
+        DaemonICEEndpoint ep = *i;
+        _DaemonICEEndpoint::AuthState authState = ep->GetAuthState();
+        _DaemonICEEndpoint::EndpointState endpointState = ep->GetEpState();
 
-        if (authState == DaemonICEEndpoint::AUTH_SUCCEEDED) {
+        if (authState == _DaemonICEEndpoint::AUTH_SUCCEEDED) {
             /*
              * The endpoint has succeeded authentication and the auth thread is
              * gone or is going away.  Take this opportunity to join the auth
@@ -1423,11 +1538,11 @@ void DaemonICETransport::ManageEndpoints(Timespec tTimeout)
          * it.  Since the threads were never started, they must not be
          * joined.
          */
-        if (endpointState == DaemonICEEndpoint::EP_FAILED) {
+        if (endpointState == _DaemonICEEndpoint::EP_FAILED) {
             QCC_DbgHLPrintf(("DaemonICETransport::ManageEndpoints(): Handle failed endpoint"));
             m_endpointList.erase(i);
             m_endpointListLock.Unlock(MUTEX_CONTEXT);
-            delete ep;
+            toDelete.insert(ep);
             m_endpointListLock.Lock(MUTEX_CONTEXT);
             i = m_endpointList.upper_bound(ep);
             continue;
@@ -1445,12 +1560,12 @@ void DaemonICETransport::ManageEndpoints(Timespec tTimeout)
          * the endpoint Join() to join the TX and RX threads and not
          * the endpoint AuthJoin() to join the auth thread.
          */
-        if (endpointState == DaemonICEEndpoint::EP_STOPPING) {
+        if (endpointState == _DaemonICEEndpoint::EP_STOPPING) {
             QCC_DbgHLPrintf(("DaemonICETransport::ManageEndpoints(): Handle stopping endpoint"));
             m_endpointList.erase(i);
             m_endpointListLock.Unlock(MUTEX_CONTEXT);
             ep->Join();
-            delete ep;
+            toDelete.insert(ep);
             m_endpointListLock.Lock(MUTEX_CONTEXT);
             i = m_endpointList.upper_bound(ep);
             continue;
@@ -1458,6 +1573,40 @@ void DaemonICETransport::ManageEndpoints(Timespec tTimeout)
         ++i;
     }
     m_endpointListLock.Unlock(MUTEX_CONTEXT);
+
+    toDelete.clear();
+    uint64_t timeNow = GetTimestamp64();
+    /* Go through the pktStreamMap and remove the ICEPacketStreams as necessary */
+    pktStreamMapLock.Lock(MUTEX_CONTEXT);
+
+    /* First remove all applicable ICEPacketStreams from PacketEngine after marking their state
+     * as disconnected */
+    PacketStreamMap::iterator pit = pktStreamMap.begin();
+    while (pit != pktStreamMap.end()) {
+        if ((pit->second.second.refCount == 0)
+            && (pit->second.second.IsDisconnecting())
+            && (pit->second.second.disconnectingTimestamp != 0)
+            && ((timeNow - pit->second.second.disconnectingTimestamp) >= ICE_PACKET_STREAM_REMOVE_INTERVAL)) {
+            pit->second.second.SetDisconnected();
+            pktStreamMapLock.Unlock(MUTEX_CONTEXT);
+            m_packetEngine.RemovePacketStream(pit->second.first);
+            pktStreamMapLock.Lock(MUTEX_CONTEXT);
+        }
+        ++pit;
+    }
+
+    /* Then remove the entries corresponding to the disconnected ICEPacketStreams from the pktStreamMap */
+    pit = pktStreamMap.begin();
+    while (pit != pktStreamMap.end()) {
+        if (pit->second.second.IsDisconnected()) {
+            pktStreamMap.erase(pit++);
+        } else {
+            ++pit;
+        }
+    }
+
+    pktStreamMapLock.Unlock(MUTEX_CONTEXT);
+
 }
 
 
@@ -1543,19 +1692,19 @@ void* DaemonICETransport::Run(void* arg)
         for (vector<Event*>::iterator i = signaledEvents.begin(); i != signaledEvents.end(); ++i) {
 
             /*
+             * Reset the Stop() event if it has been received and exit out of the for loop.
+             */
+            if (*i == &stopEvent) {
+                stopEvent.ResetEvent();
+                break;
+            }
+
+            /*
              * In order to rationalize management of resources, we manage the
              * various lists in one place on one thread.  This thread is a
              * convenient victim, so we do it here.
              */
             ManageEndpoints(tTimeout);
-
-            /*
-             * Reset the Stop() event if it has been received.
-             */
-            if (*i == &stopEvent) {
-                stopEvent.ResetEvent();
-                continue;
-            }
 
             /* If the current event received is not the stop event, then it is the wakeDaemonICETransportRun
              * event which indicates that a new AllocateICESession request has been received*/
@@ -1566,39 +1715,41 @@ void* DaemonICETransport::Run(void* arg)
             m_IncomingICESessionsLock.Lock(MUTEX_CONTEXT);
 
             while (!IncomingICESessions.empty()) {
-                QCC_DbgPrintf(("DaemonICETransport::Run(): maxAuth == %d", maxAuth));
-                QCC_DbgPrintf(("DaemonICETransport::Run(): maxConn == %d", maxConn));
-                QCC_DbgPrintf(("DaemonICETransport::Run(): mAuthList.size() == %d", m_authList.size()));
-                QCC_DbgPrintf(("DaemonICETransport::Run(): mEndpointList.size() == %d", m_endpointList.size()));
-
                 /*
                  * Do we have a slot available for a new connection?  If so, use
                  * it.
                  */
+                allocateICESessionThreadsLock.Lock(MUTEX_CONTEXT);
                 m_endpointListLock.Lock(MUTEX_CONTEXT);
-                if ((m_authList.size() < maxAuth) && (m_authList.size() + m_endpointList.size() < maxConn)) {
+                /* The size of the allocateICESessionThreads list is the number of incoming ICE connect requests - the endpoints
+                 * corresponding to which have not yet made it into the m_authList. We need to take that number into account as
+                 * well before trying to process a new incoming connect request */
+                if (((m_authList.size() + allocateICESessionThreads.size()) < maxAuth) &&
+                    ((m_authList.size() +  allocateICESessionThreads.size() + m_endpointList.size()) < maxConn)) {
+                    QCC_DbgPrintf(("DaemonICETransport::Run(): maxAuth(%d) maxConn(%d) mAuthList.size(%d) mEndpointList.size(%d) allocateICESessionThreads.size(%d)",
+                                   maxAuth, maxConn, m_authList.size(), m_endpointList.size(), allocateICESessionThreads.size()));
+                    m_endpointListLock.Unlock(MUTEX_CONTEXT);
+                    allocateICESessionThreadsLock.Unlock(MUTEX_CONTEXT);
                     /* Handle AllocateICESession on another thread */
-                    allocateICESessionThreadsLock.Lock(MUTEX_CONTEXT);
-
                     if (!m_stopping) {
                         AllocateICESessionThread* ast = new AllocateICESessionThread(this, IncomingICESessions.front());
                         status = ast->Start(NULL, ast);
                         if (status == ER_OK) {
+                            allocateICESessionThreadsLock.Lock(MUTEX_CONTEXT);
                             allocateICESessionThreads.push_back(ast);
-
+                            allocateICESessionThreadsLock.Unlock(MUTEX_CONTEXT);
                         } else {
                             QCC_LogError(status, ("DaemonICETransport::Run(): Failed to start AllocateICESessionThread"));
                         }
                     }
-                    IncomingICESessions.pop_front();
-                    allocateICESessionThreadsLock.Unlock(MUTEX_CONTEXT);
-                    m_endpointListLock.Unlock(MUTEX_CONTEXT);
                 } else {
                     m_endpointListLock.Unlock(MUTEX_CONTEXT);
-                    IncomingICESessions.clear();
-                    status = ER_AUTH_FAIL;
+                    allocateICESessionThreadsLock.Unlock(MUTEX_CONTEXT);
+                    status = ER_FAIL;
                     QCC_LogError(status, ("DaemonICETransport::Run(): No slot for new connection"));
                 }
+
+                IncomingICESessions.pop_front();
             }
 
             m_IncomingICESessionsLock.Unlock(MUTEX_CONTEXT);
@@ -1606,10 +1757,6 @@ void* DaemonICETransport::Run(void* arg)
             // Reset the wakeDaemonICETransportRun
             if (*i == &wakeDaemonICETransportRun) {
                 wakeDaemonICETransportRun.ResetEvent();
-            }
-
-            if (status != ER_OK) {
-                QCC_LogError(status, ("DaemonICETransport::Run(): Error accepting new connection. Ignoring..."));
             }
         }
 
@@ -1663,13 +1810,15 @@ QStatus DaemonICETransport::NormalizeTransportSpec(const char* inSpec, String& o
     return ER_OK;
 }
 
-QStatus DaemonICETransport::Connect(const char* connectSpec, const SessionOpts& opts, BusEndpoint** newep)
+QStatus DaemonICETransport::Connect(const char* connectSpec, const SessionOpts& opts, BusEndpoint& newEp)
 {
     QCC_DbgHLPrintf(("DaemonICETransport::Connect(): %s", connectSpec));
-
+    uint64_t timeout = InitialICEConnectTimeout();
     QStatus status = ER_FAIL;
+    ICESessionListenerImpl iceListener;
+    PeerCandidateListenerImpl peerCandidateListener;
     ICESession* iceSession = NULL;
-    DaemonICEEndpoint* conn = NULL;
+    bool epSetup = false;
 
     /*
      * We only want to allow this call to proceed if we have a running
@@ -1711,300 +1860,390 @@ QStatus DaemonICETransport::Connect(const char* connectSpec, const SessionOpts& 
         return status;
     }
 
-    ICEPacketStream* pktStream = AcquireICEPacketStream(normSpec);
-    if (!pktStream) {
-        pktStreamMapLock.Lock();
-        /*
-         * No pktStream exists. Put a dummy one on the pktStreamMap so other join attempts for the
-         * same destination (normSpec) will wait for this join's ICE dance to complete.
-         */
-        ICEPacketStream pks;
-        PacketStreamMap::iterator ins = pktStreamMap.insert(std::make_pair(normSpec, std::make_pair(pks, 1)));
-        pktStream = &(ins->second.first);
-        pktStreamMapLock.Unlock();
+    ICEPacketStreamInfo* pktStreamInfoPtr = NULL;
+    ICEPacketStream* pktStream = AcquireICEPacketStream(normSpec, &pktStreamInfoPtr);
 
-        /*
-         * Figure out the ICE Address Candidates
-         */
-        STUNServerInfo stunInfo;
-
-        /*
-         * Retrieve the STUN server information corresponding to the particular service name
-         * on the remote daemon that we are intending to connect to. The STUN server
-         * information is required to allocate the ICE candidates.
-         */
-        if (m_dm->GetSTUNInfo(true, argMap["guid"], stunInfo) == ER_OK) {
-            QCC_DbgPrintf(("DaemonICETransport::Connect(): Retrieved the STUN server information from the Discovery Manager"));
-        } else {
-            status = ER_FAIL;
-            QCC_LogError(status, ("DaemonICETransport::Connect(): Unable to retrieve the STUN server information from the Discovery Manager"));
-            goto exit;
-        }
-
-        /* Ensure that the TURN user and pwd tokens have not expired. If they have, then get new tokens from the
-         * Rendezvous Server */
-        if (!CheckTURNTokenExpiry(stunInfo)) {
-            status = GetNewTokensFromServer(true, stunInfo, argMap["guid"]);
-            if (status != ER_OK) {
-                QCC_LogError(status, ("DaemonICETransport::Connect(): Unable to retrieve new tokens from the Rendezvous Server"));
-                goto exit;
-            }
-        }
-
-        IPAddress onDemandAddress, persistentAddress;
-        m_dm->GetRendezvousConnIPAddresses(onDemandAddress, persistentAddress);
-
-        /* Gather ICE candidates */
-        status = m_iceManager.AllocateSession(true, false, m_dm->GetEnableIPv6(), &iceListener, iceSession, stunInfo,
-                                              onDemandAddress, persistentAddress);
-        if (status == ER_OK) {
-            status = iceListener.Wait();
-
-            if (ER_OK != status) {
-                if (status == ER_TIMEOUT) {
-                    QCC_LogError(status, ("DaemonICETransport::Connect(): Timed out waiting for ICE Listener change notification"));
-                } else {
-                    QCC_LogError(status, ("DaemonICETransport::Connect(): Error waiting for ICE Listener change notification"));
-                }
-            } else if (iceListener.GetState() == ICESession::ICECandidatesGathered) {
-
-                if (iceSession) {
-                    list<ICECandidates> candidates;
-                    String ufrag, pwd;
-
-                    /* Get the local ICE candidates */
-                    status = iceSession->GetLocalICECandidates(candidates, ufrag, pwd);
-
-                    if (ER_OK == status) {
-                        /* Check that the candidates list is not empty before attempting to send it to the Server */
-                        if (!candidates.empty()) {
-                            /* Send ICE candidates to server */
-                            QCC_DbgPrintf(("DaemonICETransport::Connect(): Client sending its candidates to Peer"));
-
-                            PeerCandidateListenerImpl peerCandidateListener;
-                            entry.SetClientInfo(candidates, ufrag, pwd, &peerCandidateListener);
-
-                            status = m_dm->QueueICEAddressCandidatesMessage(true, std::pair<String, DiscoveryManager::SessionEntry>(argMap["guid"], entry));
-
-                            if (status == ER_OK) {
-                                /*
-                                 * Wait for something to happen.  if we get an error, there's not
-                                 * much we can do about it but bail.
-                                 */
-                                status = peerCandidateListener.Wait();
-
-                                if (status == ER_OK) {
-                                    QCC_DbgPrintf(("DaemonICETransport::Connect(): Wake event fired\n"));
-
-                                    list<ICECandidates> peerCandidates;
-                                    String ice_frag;
-                                    String ice_pwd;
-
-                                    /* Retrieve the Service's candidates */
-                                    peerCandidateListener.GetPeerCandiates(peerCandidates, ice_frag, ice_pwd);
-
-                                    if (!peerCandidates.empty()) {
-                                        QCC_DbgPrintf(("DaemonICETransport::Connect(): Starting ICE Checks"));
-
-                                        /* Start the ICE Checks*/
-                                        status = iceSession->StartChecks(peerCandidates, false, ice_frag, ice_pwd);
-
-                                        QCC_DbgPrintf(("DaemonICETransport::Connect(): StartChecks status = 0x%x", status));
-
-                                        if (status == ER_OK) {
-                                            /* Wait for ICE to change to final state */
-                                            QCC_DbgPrintf(("DaemonICETransport::Connect(): Waiting for StartChecks to complete"));
-                                            status = iceListener.Wait();
-                                            QCC_DbgPrintf(("DaemonICETransport::Connect(): StartChecks done status=0x%x", status));
-
-                                            if (ER_OK == status) {
-                                                ICESession::ICESessionState state = iceListener.GetState();
-
-                                                QCC_DbgPrintf(("DaemonICETransport::Connect(): state=0x%x", state));
-
-                                                if (ICESession::ICEChecksSucceeded == state) {
-
-                                                    QCC_DbgPrintf(("DaemonICETransport::Connect(): ICE Checks Succeeded"));
-
-                                                    /*Make note of the selected candidate pair*/
-                                                    vector<ICECandidatePair*> selectedCandidatePairList;
-                                                    iceSession->GetSelectedCandidatePairList(selectedCandidatePairList);
-
-                                                    if (selectedCandidatePairList.size() > 0) {
-
-                                                        /* Wait for a while to let ICE settle down */
-                                                        // @@ JP THIS NEEDS WORK
-                                                        qcc::Sleep(2000);
-
-                                                        /* Disable listener threads */
-                                                        for (size_t i = 0; i < selectedCandidatePairList.size(); ++i) {
-                                                            selectedCandidatePairList[i]->local->GetStunActivity()->candidate->StopCheckListener();
-                                                        }
-
-                                                        /* Hold pktStreamMapLock while updating this pktStream */
-                                                        pktStreamMapLock.Lock(MUTEX_CONTEXT);
-
-                                                        /* Stop the STUN RxThread and claim its file descriptor as our own */
-                                                        Stun* stun = selectedCandidatePairList[0]->local->GetStunActivity()->stun;
-
-                                                        /* Wrap ICE session FD in a new ICEPacketStream (and reset ref count) */
-                                                        *pktStream = ICEPacketStream(*iceSession, *stun, *selectedCandidatePairList[0]);
-
-                                                        /* Start ICEPacketStream */
-                                                        status = pktStream->Start();
-
-                                                        /* Make Stun give up ownership of its fd */
-                                                        stun->ReleaseFD();
-
-                                                        /* Deallocate the iceSession. This must be done BEFORE the packetEngine starts using stun's fd */
-                                                        if (iceSession) {
-                                                            m_iceManager.DeallocateSession(iceSession);
-                                                            iceSession = NULL;
-                                                        }
-                                                        m_dm->RemoveSessionDetailFromMap(true, std::pair<String, DiscoveryManager::SessionEntry>(argMap["guid"], entry));
-
-                                                        /* Make the packetEngine listen on icePktStream */
-                                                        if (status == ER_OK) {
-                                                            status = m_packetEngine.AddPacketStream(*pktStream, *this);
-                                                        }
-
-                                                        if (status == ER_OK) {
-                                                            /* If we are using the local and remote host candidate, we need not send NAT keepalives or TURN refreshes */
-                                                            if ((!pktStream->IsLocalHost()) || (!pktStream->IsRemoteHost())) {
-                                                                /* Arm the keep-alive (immediate fire) */
-                                                                uint32_t zero = 0;
-                                                                qcc::AlarmListener* transportListener = this;
-                                                                AlarmContext* ctx = new AlarmContext(pktStream);
-                                                                daemonICETransportTimer.AddAlarm(Alarm(zero, transportListener, ctx, zero));
-                                                            }
-                                                        } else {
-                                                            QCC_LogError(status, ("ICEPacketStream.Start or AddPacketStream failed"));
-                                                        }
-                                                        pktStreamMapLock.Unlock();
-                                                    } else {
-                                                        status = ER_FAIL;
-                                                        QCC_LogError(status, ("DaemonICETransport::Connect():No successful candidates gathered"));
-                                                    }
-                                                } else if (ICESession::ICEChecksRunning != state) {
-                                                    status = ER_FAIL;
-                                                    QCC_LogError(status, ("DaemonICETransport::Connect():ICE Listener reported non-successful completion (%d)", state));
-                                                } else {
-                                                    status = ER_FAIL;
-                                                    QCC_LogError(status, ("DaemonICETransport::Connect(): Unexpected ICE state (%d)", state));
-                                                }
-                                            } else {
-                                                if (status == ER_TIMEOUT) {
-                                                    QCC_LogError(status, ("DaemonICETransport::Connect(): Timed out waiting for StartChecks to complete"));
-                                                } else {
-                                                    QCC_LogError(status, ("DaemonICETransport::Connect(): Error waiting for StartChecks to complete"));
-                                                }
-                                            }
-                                        } else {
-                                            QCC_LogError(status, ("DaemonICETransport::Connect(): Unable to start the ICE Checks"));
-                                        }
-                                    } else {
-                                        status = ER_FAIL;
-                                        QCC_LogError(status, ("DaemonICETransport::Connect(): Not starting the ICE checks: Peer candidates list is empty"));
-                                    }
-                                } else if (status == ER_TIMEOUT) {
-                                    QCC_DbgPrintf(("DaemonICETransport::Connect(): Wait timed out\n"));
-                                } else {
-                                    QCC_LogError(status, ("DaemonICETransport::Connect(): peerCandidateListener.Wait() Failed"));
-                                }
-                            } else {
-                                QCC_LogError(status, ("DaemonICETransport::Connect(): QueueICEAddressCandidatesMessage failed"));
-                            }
-                        } else {
-                            QCC_LogError(status, ("DaemonICETransport::Connect(): Local candidates list is empty"));
-                        }
-                    } else {
-                        QCC_LogError(status, ("DaemonICETransport::Connect(): GetLocalICECandidates failed"));
-                    }
-                } else {
-                    QCC_LogError(status, ("DaemonICETransport::Connect(): iceSession is NULL"));
-                }
-            } else {
-                status = ER_FAIL;
-                QCC_LogError(status, ("DaemonICETransport::Connect(): Unexpected ICE listener state %d. Expected %d",
-                                      iceListener.GetState(),
-                                      ICESession::ICECandidatesGathered));
-            }
-        } else {
-            QCC_LogError(status, ("DaemonICETransport::Connect(): AllocateSession failed"));
-        }
-    } else {
-        /*
-         * Attempt to reuse existing pktStream.
-         * pktStream may still be initializing from a different session's ICE dance.
-         * Wait for a fully functional pktStream or until it disappears.
-         */
-        while (pktStream && !pktStream->HasSocket()) {
-            ReleaseICEPacketStream(*pktStream);
-            qcc::Sleep(5);
-            pktStream = NULL;
-            pktStream = AcquireICEPacketStream(normSpec);
-        }
+    /*
+     * Attempt to reuse existing pktStream.
+     * pktStream may still be initializing from a different session's ICE dance.
+     * Wait for a fully functional pktStream or until it disappears or until
+     * we timeout.
+     */
+    while (pktStream && pktStreamInfoPtr && (!pktStreamInfoPtr->IsConnected()) && (!IsICEConnectTimedOut(timeout))) {
+        ReleaseICEPacketStream(*pktStream);
+        qcc::Sleep(5);
+        pktStream = NULL;
+        pktStreamInfoPtr = NULL;
+        pktStream = AcquireICEPacketStream(normSpec, &pktStreamInfoPtr);
     }
 
-    /* Make sure we have a pktStream */
-    if (!pktStream) {
-        status = ER_BUS_CONNECT_FAILED;
+    if (IsICEConnectTimedOut(timeout)) {
+        /* Do not worry about acquiring a packetStream in the above loop and not releasing it here in the event
+         * of a timeout. It is released at the end of this function call */
+        status = ER_TIMEOUT;
+        QCC_LogError(status, ("%s: ICE connect timed out", __FUNCTION__));
+    } else {
+        /* If we found no existing ICEPacketStream or could not reuse an existing one for
+         * some reason, then set up a new one */
+        if (!pktStream) {
+            QCC_DbgPrintf(("%s: Setting up a new ICEPacketStream", __FUNCTION__));
+            pktStreamMapLock.Lock(MUTEX_CONTEXT);
+            /*
+             * No pktStream exists. Put a dummy one on the pktStreamMap so other join attempts for the
+             * same destination (normSpec) will wait for this join's ICE dance to complete.
+             */
+            ICEPacketStream pks;
+            ICEPacketStreamInfo pktStreamInfo(1, ICE_PACKET_STREAM_CONNECTING);
+            PacketStreamMap::iterator ins = pktStreamMap.insert(std::make_pair(normSpec, std::make_pair(pks, pktStreamInfo)));
+            pktStream = &(ins->second.first);
+            pktStreamInfoPtr = &(ins->second.second);
+            pktStreamMapLock.Unlock(MUTEX_CONTEXT);
+
+            /*
+             * Figure out the ICE Address Candidates
+             */
+            STUNServerInfo stunInfo;
+
+            /*
+             * Retrieve the STUN server information corresponding to the particular service name
+             * on the remote daemon that we are intending to connect to. The STUN server
+             * information is required to allocate the ICE candidates.
+             */
+            if (m_dm->GetSTUNInfo(true, argMap["guid"], stunInfo) == ER_OK) {
+                QCC_DbgPrintf(("DaemonICETransport::Connect(): Retrieved the STUN server information from the Discovery Manager"));
+            } else {
+                status = ER_FAIL;
+                QCC_LogError(status, ("DaemonICETransport::Connect(): Unable to retrieve the STUN server information from the Discovery Manager"));
+                goto exit;
+            }
+
+            /* Ensure that the TURN user and pwd tokens have not expired. If they have, then get new tokens from the
+             * Rendezvous Server */
+            if (!CheckTURNTokenExpiry(stunInfo)) {
+                if (IsICEConnectTimedOut(timeout)) {
+                    /* Do not worry about not releasing the packetStream here in the event
+                     * of a timeout. It is released at the end of this function call */
+                    status = ER_TIMEOUT;
+                    QCC_LogError(status, ("%s: ICE connect timed out", __FUNCTION__));
+                } else {
+                    status = GetNewTokensFromServer(true, stunInfo, argMap["guid"], ICEConnectTimeout(timeout));
+                }
+
+                if (status != ER_OK) {
+                    QCC_LogError(status, ("DaemonICETransport::Connect(): Unable to retrieve new tokens from the Rendezvous Server"));
+                    goto exit;
+                }
+            }
+
+            IPAddress onDemandAddress, persistentAddress;
+            m_dm->GetRendezvousConnIPAddresses(onDemandAddress, persistentAddress);
+
+            /* Gather ICE candidates */
+            status = m_iceManager.AllocateSession(true, false, m_dm->GetEnableIPv6(), &iceListener, iceSession, stunInfo,
+                                                  onDemandAddress, persistentAddress);
+            if (status == ER_OK) {
+                if (IsICEConnectTimedOut(timeout)) {
+                    /* Do not worry about releasing the packetStream here in the event
+                     * of a timeout. It is released at the end of this function call */
+                    status = ER_TIMEOUT;
+                    QCC_LogError(status, ("%s: ICE connect timed out", __FUNCTION__));
+                } else {
+                    status = iceListener.Wait(ICEConnectTimeout(timeout));
+
+                    if (ER_OK != status) {
+                        if (status == ER_TIMEOUT) {
+                            QCC_LogError(status, ("DaemonICETransport::Connect(): Timed out waiting for ICE Listener change notification"));
+                        } else if (status == ER_STOPPING_THREAD) {
+                            QCC_LogError(status, ("DaemonICETransport::Connect(): Thread is stopping"));
+                        } else {
+                            QCC_LogError(status, ("DaemonICETransport::Connect(): Error waiting for ICE Listener change notification"));
+                        }
+                    } else if (iceListener.GetState() == ICESession::ICECandidatesGathered) {
+
+                        if (iceSession) {
+                            list<ICECandidates> candidates;
+                            String ufrag, pwd;
+
+                            /* Get the local ICE candidates */
+                            status = iceSession->GetLocalICECandidates(candidates, ufrag, pwd);
+
+                            if (ER_OK == status) {
+                                /* Check that the candidates list is not empty before attempting to send it to the Server */
+                                if (!candidates.empty()) {
+                                    /* Send ICE candidates to server */
+                                    QCC_DbgPrintf(("DaemonICETransport::Connect(): Client sending its candidates to Peer"));
+
+                                    entry.SetClientInfo(candidates, ufrag, pwd, &peerCandidateListener);
+
+                                    status = m_dm->QueueICEAddressCandidatesMessage(true, std::pair<String, DiscoveryManager::SessionEntry>(argMap["guid"], entry));
+
+                                    if (status == ER_OK) {
+
+                                        if (IsICEConnectTimedOut(timeout)) {
+                                            /* Do not worry about releasing the packetStream here in the event
+                                             * of a timeout. It is released at the end of this function call */
+                                            status = ER_TIMEOUT;
+                                            QCC_LogError(status, ("%s: ICE connect timed out", __FUNCTION__));
+                                        } else {
+                                            /*
+                                             * Wait for something to happen.  if we get an error, there's not
+                                             * much we can do about it but bail.
+                                             */
+                                            status = peerCandidateListener.Wait(ICEConnectTimeout(timeout));
+
+                                            if (status == ER_OK) {
+                                                QCC_DbgPrintf(("DaemonICETransport::Connect(): Wake event fired\n"));
+
+                                                list<ICECandidates> peerCandidates;
+                                                String ice_frag;
+                                                String ice_pwd;
+
+                                                /* Retrieve the Service's candidates */
+                                                peerCandidateListener.GetPeerCandiates(peerCandidates, ice_frag, ice_pwd);
+
+                                                if (!peerCandidates.empty()) {
+                                                    QCC_DbgPrintf(("DaemonICETransport::Connect(): Starting ICE Checks"));
+
+                                                    /* Start the ICE Checks*/
+                                                    status = iceSession->StartChecks(peerCandidates, false, ice_frag, ice_pwd);
+
+                                                    QCC_DbgPrintf(("DaemonICETransport::Connect(): StartChecks status = 0x%x", status));
+
+                                                    if (status == ER_OK) {
+                                                        if (IsICEConnectTimedOut(timeout)) {
+                                                            /* Do not worry about releasing the packetStream here in the event
+                                                             * of a timeout. It is released at the end of this function call */
+                                                            status = ER_TIMEOUT;
+                                                            QCC_LogError(status, ("%s: ICE connect timed out", __FUNCTION__));
+                                                        } else {
+                                                            /* Wait for ICE to change to final state */
+                                                            QCC_DbgPrintf(("DaemonICETransport::Connect(): Waiting for StartChecks to complete"));
+                                                            status = iceListener.Wait(ICEConnectTimeout(timeout));
+                                                            QCC_DbgPrintf(("DaemonICETransport::Connect(): StartChecks done status=0x%x", status));
+
+                                                            if (ER_OK == status) {
+                                                                ICESession::ICESessionState state = iceListener.GetState();
+
+                                                                QCC_DbgPrintf(("DaemonICETransport::Connect(): state=0x%x", state));
+
+                                                                if (ICESession::ICEChecksSucceeded == state) {
+
+                                                                    QCC_DbgPrintf(("DaemonICETransport::Connect(): ICE Checks Succeeded"));
+
+                                                                    /*Make note of the selected candidate pair*/
+                                                                    vector<ICECandidatePair*> selectedCandidatePairList;
+                                                                    iceSession->GetSelectedCandidatePairList(selectedCandidatePairList);
+
+                                                                    if (selectedCandidatePairList.size() > 0) {
+
+                                                                        /* Wait for a while to let ICE settle down */
+                                                                        // @@ JP THIS NEEDS WORK
+                                                                        qcc::Sleep(2000);
+
+                                                                        /* Disable listener threads */
+                                                                        for (size_t i = 0; i < selectedCandidatePairList.size(); ++i) {
+                                                                            selectedCandidatePairList[i]->local->GetStunActivity()->candidate->StopCheckListener();
+                                                                        }
+
+                                                                        /* Hold pktStreamMapLock while updating this pktStream */
+                                                                        pktStreamMapLock.Lock(MUTEX_CONTEXT);
+
+                                                                        /* Stop the STUN RxThread and claim its file descriptor as our own */
+                                                                        Stun* stun = selectedCandidatePairList[0]->local->GetStunActivity()->stun;
+
+                                                                        /* Wrap ICE session FD in a new ICEPacketStream (and reset ref count) */
+                                                                        *pktStream = ICEPacketStream(*iceSession, *stun, *selectedCandidatePairList[0]);
+
+                                                                        /* Start ICEPacketStream */
+                                                                        pktStream->Start();
+
+                                                                        /* Make Stun give up ownership of its fd */
+                                                                        stun->ReleaseFD();
+
+                                                                        /* Deallocate the iceSession. This must be done BEFORE the packetEngine starts using stun's fd */
+                                                                        if (iceSession) {
+                                                                            m_iceManager.DeallocateSession(iceSession);
+                                                                            iceSession = NULL;
+                                                                        }
+                                                                        m_dm->RemoveSessionDetailFromMap(true, std::pair<String, DiscoveryManager::SessionEntry>(argMap["guid"], entry));
+
+                                                                        /* Make the packetEngine listen on icePktStream */
+                                                                        status = m_packetEngine.AddPacketStream(*pktStream, *this);
+
+                                                                        if (status == ER_OK) {
+                                                                            /* If we are using the local and remote host candidate, we need not send NAT keepalives or TURN refreshes */
+                                                                            if ((!pktStream->IsLocalHost()) || (!pktStream->IsRemoteHost())) {
+                                                                                /* Arm the keep-alive (immediate fire) */
+                                                                                uint32_t zero = 0;
+                                                                                qcc::AlarmListener* transportListener = this;
+                                                                                AlarmContext* ctx = new AlarmContext(pktStream);
+                                                                                status = daemonICETransportTimer.AddAlarm(Alarm(zero, transportListener, ctx, zero));
+
+                                                                                if (status == ER_OK) {
+                                                                                    QCC_DbgPrintf(("%s: Successfully added NAT keepalive alarm to daemonICETransportTimer", __FUNCTION__));
+                                                                                } else {
+                                                                                    QCC_LogError(status, ("%s: Adding NAT keepalive alarm to daemonICETransportTimer failed", __FUNCTION__));
+                                                                                }
+                                                                            }
+                                                                        } else {
+                                                                            QCC_LogError(status, ("ICEPacketStream.AddPacketStream failed"));
+                                                                        }
+
+                                                                        /* If something failed, set the ICEPacketStream Connection State to disconnecting so that no other connect
+                                                                         * attempt tries to use it */
+                                                                        if (status != ER_OK) {
+                                                                            pktStreamInfoPtr->SetDisconnecting();
+                                                                        }
+
+                                                                        pktStreamMapLock.Unlock(MUTEX_CONTEXT);
+                                                                    } else {
+                                                                        status = ER_FAIL;
+                                                                        QCC_LogError(status, ("DaemonICETransport::Connect():No successful candidates gathered"));
+                                                                    }
+                                                                } else if (ICESession::ICEChecksRunning != state) {
+                                                                    status = ER_FAIL;
+                                                                    QCC_LogError(status, ("DaemonICETransport::Connect():ICE Listener reported non-successful completion (%d)", state));
+                                                                } else {
+                                                                    status = ER_FAIL;
+                                                                    QCC_LogError(status, ("DaemonICETransport::Connect(): Unexpected ICE state (%d)", state));
+                                                                }
+                                                            } else {
+                                                                if (status == ER_TIMEOUT) {
+                                                                    QCC_LogError(status, ("DaemonICETransport::Connect(): Timed out waiting for StartChecks to complete"));
+                                                                } else if (status == ER_STOPPING_THREAD) {
+                                                                    QCC_LogError(status, ("DaemonICETransport::Connect(): Thread is stopping"));
+                                                                } else {
+                                                                    QCC_LogError(status, ("DaemonICETransport::Connect(): Error waiting for StartChecks to complete"));
+                                                                }
+                                                            }
+                                                        }
+                                                    } else {
+                                                        QCC_LogError(status, ("DaemonICETransport::Connect(): Unable to start the ICE Checks"));
+                                                    }
+                                                } else {
+                                                    status = ER_FAIL;
+                                                    QCC_LogError(status, ("DaemonICETransport::Connect(): Not starting the ICE checks: Peer candidates list is empty"));
+                                                }
+                                            } else if (status == ER_TIMEOUT) {
+                                                QCC_DbgPrintf(("DaemonICETransport::Connect(): Wait timed out\n"));
+                                            } else {
+                                                QCC_LogError(status, ("DaemonICETransport::Connect(): peerCandidateListener.Wait() Failed"));
+                                            }
+                                        }
+                                    } else {
+                                        QCC_LogError(status, ("DaemonICETransport::Connect(): QueueICEAddressCandidatesMessage failed"));
+                                    }
+                                } else {
+                                    QCC_LogError(status, ("DaemonICETransport::Connect(): Local candidates list is empty"));
+                                }
+                            } else {
+                                QCC_LogError(status, ("DaemonICETransport::Connect(): GetLocalICECandidates failed"));
+                            }
+                        } else {
+                            QCC_LogError(status, ("DaemonICETransport::Connect(): iceSession is NULL"));
+                        }
+                    } else {
+                        status = ER_FAIL;
+                        QCC_LogError(status, ("DaemonICETransport::Connect(): Unexpected ICE listener state %d. Expected %d",
+                                              iceListener.GetState(),
+                                              ICESession::ICECandidatesGathered));
+                    }
+                }
+            } else {
+                QCC_LogError(status, ("DaemonICETransport::Connect(): AllocateSession failed"));
+            }
+        }
     }
 
     /* If we created or reused an ICEPacketStream, then wrap it in a DamonICEEndpoint */
     if (status == ER_OK) {
-        conn = new DaemonICEEndpoint(this, m_bus, false, normSpec, *pktStream);
-        /* Setup the PacketEngine connection */
-        status = conn->PacketEngineConnect(pktStream->GetICERemoteAddr(), pktStream->GetICERemotePort());
-        if (status == ER_OK) {
-            /*
-             * On the active side of a connection, we don't need an authentication
-             * thread to run since we have the caller thread.  We do have to put the
-             * endpoint on the endpoint list to be assured that errors get logged.
-             * By marking the connection as active, we prevent the server accept thread
-             * from cleaning up this endpoint.  For consistency, we mark the endpoint
-             * as authenticating to avoid ugly surprises.
-             */
-            conn->SetActive();
-            conn->SetAuthenticating();
-            m_endpointListLock.Lock(MUTEX_CONTEXT);
-            m_endpointList.insert(conn);
-            m_endpointListLock.Unlock(MUTEX_CONTEXT);
-
-            /* Initialized the features for this endpoint */
-            conn->GetFeatures().isBusToBus = true;
-            conn->GetFeatures().allowRemote = m_bus.GetInternal().AllowRemoteMessages();
-            conn->GetFeatures().handlePassing = false;
-
-            String authName;
-            String redirection;
-            /*
-             * Go ahead and do the authentication in the context of this thread.
-             */
-            status = conn->Establish("ANONYMOUS", authName, redirection);
+        if (IsICEConnectTimedOut(timeout)) {
+            /* Do not worry about releasing the packetStream here in the event
+             * of a timeout. It is released at the end of this function call */
+            status = ER_TIMEOUT;
+            QCC_LogError(status, ("%s: ICE connect timed out", __FUNCTION__));
+        } else {
+            static const bool falsiness = false;
+            DaemonICETransport* ptr = this;
+            DaemonICEEndpoint iceEp = DaemonICEEndpoint(ptr, m_bus, falsiness, normSpec, *pktStream);
+            /* Setup the PacketEngine connection */
+            status = iceEp->PacketEngineConnect(pktStream->GetICERemoteAddr(), pktStream->GetICERemotePort(), ICEConnectTimeout(timeout));
             if (status == ER_OK) {
-                conn->SetListener(this);
-                status = conn->Start();
+
+                /*
+                 * On the active side of a connection, we don't need an authentication
+                 * thread to run since we have the caller thread.  We do have to put the
+                 * endpoint on the endpoint list to be assured that errors get logged.
+                 * By marking the connection as active, we prevent the server accept thread
+                 * from cleaning up this endpoint.  For consistency, we mark the endpoint
+                 * as authenticating to avoid ugly surprises.
+                 */
+                iceEp->SetActive();
+                iceEp->SetAuthenticating();
+                m_endpointListLock.Lock(MUTEX_CONTEXT);
+                m_endpointList.insert(iceEp);
+                m_endpointListLock.Unlock(MUTEX_CONTEXT);
+
+                newEp = BusEndpoint::cast(iceEp);
+
+                epSetup = true;
+
+                /* Set the ICEPacketStream Connection State to connected if this connect attempt happens to be the
+                 * one that has set up this ICEPacketStream */
+                pktStreamMapLock.Lock(MUTEX_CONTEXT);
+                if (pktStreamInfoPtr->IsConnecting()) {
+                    pktStreamInfoPtr->SetConnected();
+                }
+                pktStreamMapLock.Unlock(MUTEX_CONTEXT);
+
+                /* Initialized the features for this endpoint */
+                iceEp->GetFeatures().isBusToBus = true;
+                iceEp->GetFeatures().allowRemote = m_bus.GetInternal().AllowRemoteMessages();
+                iceEp->GetFeatures().handlePassing = false;
+
+                String authName;
+                String redirection;
+                /*
+                 * Go ahead and do the authentication in the context of this thread.
+                 */
+                status = iceEp->Establish("ANONYMOUS", authName, redirection);
+
                 if (status == ER_OK) {
-                    m_endpointListLock.Lock(MUTEX_CONTEXT);
-                    conn->SetEpStarted();
-                    m_endpointListLock.Unlock(MUTEX_CONTEXT);
+                    iceEp->SetListener(this);
+                    status = iceEp->Start();
+                    if (status == ER_OK) {
+                        m_endpointListLock.Lock(MUTEX_CONTEXT);
+                        iceEp->SetEpStarted();
+                        m_endpointListLock.Unlock(MUTEX_CONTEXT);
+                    } else {
+                        m_endpointListLock.Lock(MUTEX_CONTEXT);
+                        iceEp->SetEpFailed();
+                        m_endpointListLock.Unlock(MUTEX_CONTEXT);
+                    }
                 } else {
                     m_endpointListLock.Lock(MUTEX_CONTEXT);
-                    conn->SetEpFailed();
+                    iceEp->SetEpFailed();
                     m_endpointListLock.Unlock(MUTEX_CONTEXT);
                 }
-            } else {
                 m_endpointListLock.Lock(MUTEX_CONTEXT);
-                conn->SetEpFailed();
+                iceEp->SetAuthDone();
                 m_endpointListLock.Unlock(MUTEX_CONTEXT);
+
+                if (status != ER_OK) {
+                    /* If there was an issue, wake up the DaemonICETransport::Run() thread
+                     * so that ManageEndpoints() can clean-up the endpoint */
+                    wakeDaemonICETransportRun.SetEvent();
+                }
+            } else {
+                /* Set the ICEPacketStream Connection State to disconnecting if the state is connecting */
+                pktStreamMapLock.Lock(MUTEX_CONTEXT);
+                if (pktStreamInfoPtr->IsConnecting()) {
+                    pktStreamInfoPtr->SetDisconnecting();
+                }
+                pktStreamMapLock.Unlock(MUTEX_CONTEXT);
+                /* Set the status to indicate that the connect attempt failed */
+                status = ER_BUS_CONNECT_FAILED;
             }
-            m_endpointListLock.Lock(MUTEX_CONTEXT);
-            conn->SetAuthDone();
-            m_endpointListLock.Unlock(MUTEX_CONTEXT);
-        } else {
-            delete conn;
-            conn = NULL;
         }
     }
 
@@ -2015,25 +2254,30 @@ QStatus DaemonICETransport::Connect(const char* connectSpec, const SessionOpts& 
     }
     m_dm->RemoveSessionDetailFromMap(true, std::pair<String, DiscoveryManager::SessionEntry>(argMap["guid"], entry));
 
+
+    if ((status == ER_OK) && (IsICEConnectTimedOut(timeout))) {
+        /* Do not worry about releasing the packetStream here in the event
+         * of a timeout. It is released at the end of this function call */
+        status = ER_TIMEOUT;
+        QCC_LogError(status, ("%s: ICE connect timed out", __FUNCTION__));
+    }
+
 exit:
     /* Set caller's ep ref */
     if (status != ER_OK) {
-        if (newep) {
-            *newep = NULL;
-        }
-
-        /* If an endpoint was not created, there is most likely a dummy packetStream entry corresponding to this connect
-         * attempt that is hanging around in the packetStreamMap. We need to release that here or else any subsequent
-         * connect attempt to the same remote daemon will wait infinitely on this packetStream which is never going to
-         * come up. */
-        if (!conn) {
+        if (epSetup) {
+            newEp->Invalidate();
+            m_endpointListLock.Lock(MUTEX_CONTEXT);
+            (DaemonICEEndpoint::cast(newEp))->SetEpFailed();
+            m_endpointListLock.Unlock(MUTEX_CONTEXT);
+        } else {
+            /* If an endpoint was not created, there is most likely a dummy packetStream entry corresponding to this connect
+             * attempt that is hanging around in the packetStreamMap. We need to release that here or else any subsequent
+             * connect attempt to the same remote daemon will wait infinitely on this packetStream which is never going to
+             * come up. */
             if (pktStream) {
                 ReleaseICEPacketStream(*pktStream);
             }
-        }
-    } else {
-        if (newep && (conn != NULL)) {
-            *newep = conn;
         }
     }
 
@@ -2094,9 +2338,9 @@ QStatus DaemonICETransport::Disconnect(const char* connectSpec)
      */
     status = ER_BUS_BAD_TRANSPORT_ARGS;
     m_endpointListLock.Lock(MUTEX_CONTEXT);
-    for (set<DaemonICEEndpoint*>::iterator i = m_endpointList.begin(); i != m_endpointList.end(); ++i) {
+    for (set<DaemonICEEndpoint>::iterator i = m_endpointList.begin(); i != m_endpointList.end(); ++i) {
         if ((*i)->GetConnectSpec() == connectSpec) {
-            DaemonICEEndpoint* ep = *i;
+            DaemonICEEndpoint ep = *i;
             ep->SetSuddenDisconnect(false);
             m_endpointListLock.Unlock(MUTEX_CONTEXT);
             return ep->Stop();
@@ -2283,7 +2527,7 @@ void DaemonICETransport::DisableDiscovery(const char* namePrefix)
     }
 }
 
-QStatus DaemonICETransport::EnableAdvertisement(const String& advertiseName)
+QStatus DaemonICETransport::EnableAdvertisement(const String& advertiseName, bool quietly)
 {
     /*
      * We only want to allow this call to proceed if we have a running Run
@@ -2383,6 +2627,12 @@ void DaemonICETransport::PurgeSessionsMap(String peerID, const vector<String>* n
 
 void DaemonICETransport::ICECallback::ICE(ajn::DiscoveryManager::CallbackType cbType, const String& guid, const vector<String>* nameList, uint8_t ttl)
 {
+
+    if (m_daemonICETransport->IsRunning() == false || m_daemonICETransport->m_stopping == true) {
+        QCC_LogError(ER_BUS_TRANSPORT_NOT_STARTED, ("%s: DaemonICETransport not running or stopping; exiting", __FUNCTION__));
+        return;
+    }
+
     /*
      * Whenever the Discovery Manager receives a message indicating that a bus-name
      * is out on the network somewhere, it sends a message back to us via this
@@ -2431,7 +2681,7 @@ bool DaemonICETransport::CheckTURNTokenExpiry(STUNServerInfo stunInfo)
 {
     QCC_DbgPrintf(("DaemonICETransport::CheckTURNTokenExpiry()"));
 
-    uint32_t tNow = GetTimestamp();
+    uint64_t tNow = GetTimestamp64();
 
     if ((tNow - stunInfo.recvTime) >= stunInfo.expiryTime) {
         QCC_DbgPrintf(("DaemonICETransport::CheckTURNTokenExpiry(): Tokens expired"));
@@ -2442,7 +2692,7 @@ bool DaemonICETransport::CheckTURNTokenExpiry(STUNServerInfo stunInfo)
     return true;
 }
 
-QStatus DaemonICETransport::GetNewTokensFromServer(bool client, STUNServerInfo& stunInfo, String remotePeerAddress)
+QStatus DaemonICETransport::GetNewTokensFromServer(bool client, STUNServerInfo& stunInfo, String remotePeerAddress, uint32_t timeout)
 {
     QCC_DbgPrintf(("DaemonICETransport::GetNewTokensFromServer()"));
 
@@ -2455,19 +2705,19 @@ QStatus DaemonICETransport::GetNewTokensFromServer(bool client, STUNServerInfo& 
 
     m_dm->ComposeAndQueueTokenRefreshMessage(refreshMessage);
 
-    QStatus status = tokenRefreshListener.Wait();
+    QStatus status = tokenRefreshListener.Wait(timeout);
 
     if (status != ER_OK) {
         QCC_LogError(status, ("DaemonICETransport::GetNewTokensFromServer(): tokenRefreshListener wait failed"));
     } else {
         QCC_DbgPrintf(("DaemonICETransport::GetNewTokensFromServer(): Returned from tokenRefreshListener wait"));
 
-        QCC_DbgPrintf(("DaemonICETransport::GetNewTokensFromServer(): Before: acct=%s, pwd=%s, recvTime=%d, expiryTime=%d",
+        QCC_DbgPrintf(("DaemonICETransport::GetNewTokensFromServer(): Before: acct=%s, pwd=%s, recvTime=%llu, expiryTime=%d",
                        stunInfo.acct.c_str(), stunInfo.pwd.c_str(), stunInfo.recvTime, stunInfo.expiryTime));
 
         tokenRefreshListener.GetTokens(stunInfo.acct, stunInfo.pwd, stunInfo.recvTime, stunInfo.expiryTime);
 
-        QCC_DbgPrintf(("DaemonICETransport::GetNewTokensFromServer(): After: acct=%s, pwd=%s, recvTime=%d, expiryTime=%d",
+        QCC_DbgPrintf(("DaemonICETransport::GetNewTokensFromServer(): After: acct=%s, pwd=%s, recvTime=%llu, expiryTime=%d",
                        stunInfo.acct.c_str(), stunInfo.pwd.c_str(), stunInfo.recvTime, stunInfo.expiryTime));
     }
 
@@ -2485,29 +2735,49 @@ void DaemonICETransport::AlarmTriggered(const Alarm& alarm, QStatus reason)
     {
         ICEPacketStream* ps = ctx->pktStream;
 
+        ICEPacketStreamInfo* pktStreamInfoPtr = NULL;
         /* Make sure PacketStream is still alive before calling nat/refresh code */
-        QStatus status = AcquireICEPacketStreamByPointer(ps);
+        QStatus status = AcquireICEPacketStreamByPointer(ps, &pktStreamInfoPtr);
 
-        if ((status == ER_OK) && !ps->HasSocket()) {
-            status = ER_FAIL;
-            ReleaseICEPacketStream(*ps);
-        }
+        if (status == ER_OK) {
 
-        if ((status == ER_OK) && (alarm == ps->GetTimeoutAlarm())) {
-            /* PacketEngine Accept timeout */
-            QCC_DbgPrintf(("DaemonICETransport::AlarmTriggered: Removing pktStream %p due to PacketEngine accept timeout", ps));
-            ReleaseICEPacketStream(*ps);
-            ReleaseICEPacketStream(*ps);
-        } else if (status == ER_OK) {
-            /*
-             * We need to send a NAT keep alive or TURN refresh only if the alarm has not
-             * been triggered during a shutdown.
-             */
-            if (reason == ER_OK) {
-                /* Send NAT keep alive and/or turn refresh */
-                SendSTUNKeepAliveAndTURNRefreshRequest(*ps);
+            if (alarm == ps->GetTimeoutAlarm()) {
+
+                /* PacketEngine Accept timeout */
+                QCC_DbgPrintf(("DaemonICETransport::AlarmTriggered: Removing pktStream %p due to PacketEngine accept timeout", ps));
+
+                /* PacketEngineAccept on an ICEPacketStream timed out. So delete the AllocateICESessionThread
+                 * instance that setup that ICEPacketStream and also remove it from the allocateICESessionThreads list */
+                if (pktStreamInfoPtr->allocateICESessionThreadPtr) {
+                    DeleteAllocateICESessionThread(pktStreamInfoPtr->allocateICESessionThreadPtr);
+                }
+
+                /* Set the ICEPacketStream connection state to disconnecting if the state is connecting */
+                pktStreamMapLock.Lock(MUTEX_CONTEXT);
+                if (pktStreamInfoPtr->IsConnecting()) {
+                    pktStreamInfoPtr->SetDisconnecting();
+                }
+                pktStreamMapLock.Unlock(MUTEX_CONTEXT);
+
+                /* We have to release the packet stream here to negate the effect of acquiring the ICEPacketStream in
+                 * the AllocateICESessionThread::Run() */
+                ReleaseICEPacketStream(*ps);
+
+            } else {
+                /*
+                 * We need to send a NAT keep alive or TURN refresh only if the alarm has not
+                 * been triggered during a shutdown.
+                 */
+                if (reason == ER_OK) {
+                    /* Send NAT keep alive and/or turn refresh */
+                    SendSTUNKeepAliveAndTURNRefreshRequest(*ps);
+                }
             }
+
+            /* Release the ICEPacketStream here to negate the effect of AcquireICEPacketStreamByPointer at the start of this
+             * function */
             ReleaseICEPacketStream(*ps);
+
         } else {
             /* Cant find pktStream */
             QCC_DbgPrintf(("DaemonICETransport::AlarmTriggered: PktStream=%p was not found. keepalive/refresh timer disabled for this pktStream", ps));
@@ -2548,29 +2818,54 @@ void DaemonICETransport::AlarmTriggered(const Alarm& alarm, QStatus reason)
     delete ctx;
 }
 
-ICEPacketStream* DaemonICETransport::AcquireICEPacketStream(const String& connectSpec)
+ICEPacketStream* DaemonICETransport::AcquireICEPacketStream(const String& connectSpec, ICEPacketStreamInfo** pktStreamInfoPtr)
 {
     ICEPacketStream* ret = NULL;
+
     pktStreamMapLock.Lock(MUTEX_CONTEXT);
-    multimap<String, pair<ICEPacketStream, uint32_t> >::iterator it = pktStreamMap.find(connectSpec);
-    if (it != pktStreamMap.end()) {
-        it->second.second++;
-        QCC_DbgPrintf(("%s: Acquired packet stream %s refCount=%d", __FUNCTION__, connectSpec.c_str(), it->second.second));
-        ret = &(it->second.first);
+    /* First check for any ICEPacketStream with a connected state */
+    PacketStreamMap::iterator it = pktStreamMap.begin();
+    while (it != pktStreamMap.end()) {
+        if ((connectSpec == it->first) && (it->second.second.IsConnected())) {
+            it->second.second.refCount++;
+            QCC_DbgPrintf(("%s: Acquired packet stream in connected state refCount=%d", __FUNCTION__, it->second.second.refCount));
+            ret = &(it->second.first);
+            *pktStreamInfoPtr = &(it->second.second);
+            break;
+        }
+        ++it;
+    }
+
+    /* If we did not find any ICEPacketStream with a connected state, settle for an
+     * ICEPacketStream with a connecting state */
+    if (!ret) {
+        it = pktStreamMap.begin();
+        while (it != pktStreamMap.end()) {
+            if ((connectSpec == it->first) && (it->second.second.IsConnecting())) {
+                it->second.second.refCount++;
+                QCC_DbgPrintf(("%s: Acquired packet stream in connecting state refCount=%d", __FUNCTION__, it->second.second.refCount));
+                ret = &(it->second.first);
+                *pktStreamInfoPtr = &(it->second.second);
+                break;
+            }
+            ++it;
+        }
     }
     pktStreamMapLock.Unlock(MUTEX_CONTEXT);
+
     return ret;
 }
 
-QStatus DaemonICETransport::AcquireICEPacketStreamByPointer(ICEPacketStream* icePktStream)
+QStatus DaemonICETransport::AcquireICEPacketStreamByPointer(ICEPacketStream* icePktStream, ICEPacketStreamInfo** pktStreamInfoPtr)
 {
     QStatus status = ER_FAIL;
     pktStreamMapLock.Lock(MUTEX_CONTEXT);
-    multimap<String, pair<ICEPacketStream, uint32_t> >::iterator it = pktStreamMap.begin();
+    PacketStreamMap::iterator it = pktStreamMap.begin();
     while (it != pktStreamMap.end()) {
-        if (icePktStream == &(it->second.first)) {
-            it->second.second++;
-            QCC_DbgPrintf(("%s: Acquired packet stream refCount=%d", __FUNCTION__, it->second.second));
+        if ((icePktStream == &(it->second.first)) && (it->second.first.HasSocket()) && (!it->second.second.IsDisconnected())) {
+            it->second.second.refCount++;
+            *pktStreamInfoPtr = &(it->second.second);
+            QCC_DbgPrintf(("%s: Acquired packet stream refCount=%d", __FUNCTION__, it->second.second.refCount));
             status = ER_OK;
             break;
         }
@@ -2586,17 +2881,16 @@ void DaemonICETransport::ReleaseICEPacketStream(const ICEPacketStream& icePktStr
 
     pktStreamMapLock.Lock(MUTEX_CONTEXT);
     bool found = false;
-    multimap<String, pair<ICEPacketStream, uint32_t> >::iterator it = pktStreamMap.begin();
+    PacketStreamMap::iterator it = pktStreamMap.begin();
     while (it != pktStreamMap.end()) {
-        if ((&icePktStream == &(it->second.first)) && (it->second.second > 0)) {
-            --it->second.second;
-            QCC_DbgPrintf(("%s: Releasing packet stream %p refCount=%d", __FUNCTION__, &icePktStream, it->second.second));
-            if (it->second.second == 0) {
-                QStatus status = m_packetEngine.RemovePacketStream(it->second.first);
-                if (status != ER_OK) {
-                    QCC_LogError(status, ("RemovePacketStream failed"));
+        if ((&icePktStream == &(it->second.first)) && (it->second.second.refCount > 0)) {
+            --it->second.second.refCount;
+            QCC_DbgPrintf(("%s: Releasing packet stream %p with refCount=%d", __FUNCTION__, &icePktStream, it->second.second.refCount));
+            if (it->second.second.refCount == 0) {
+                /* If the state of the ICEPacketStream is not disconnecting, then we have to set it to disconnecting */
+                if (!it->second.second.IsDisconnecting()) {
+                    it->second.second.SetDisconnecting();
                 }
-                pktStreamMap.erase(it);
             }
             found = true;
             break;
@@ -2620,9 +2914,10 @@ void DaemonICETransport::StopAllEndpoints(bool isSuddenDisconnect) {
      * data structure.  We call Stop() to stop that thread from running.  The
      * endpoint Rx and Tx threads will not be running yet.
      */
-    for (set<DaemonICEEndpoint*>::iterator i = m_authList.begin(); i != m_authList.end(); ++i) {
-        (*i)->SetSuddenDisconnect(isSuddenDisconnect);
-        (*i)->AuthStop();
+    for (set<DaemonICEEndpoint>::iterator i = m_authList.begin(); i != m_authList.end(); ++i) {
+        DaemonICEEndpoint ep = (*i);
+        ep->SetSuddenDisconnect(isSuddenDisconnect);
+        ep->AuthStop();
     }
 
     /*
@@ -2633,9 +2928,10 @@ void DaemonICETransport::StopAllEndpoints(bool isSuddenDisconnect) {
      * the connection is on the m_endpointList, we know that the authentication
      * thread has handed off responsibility.
      */
-    for (set<DaemonICEEndpoint*>::iterator i = m_endpointList.begin(); i != m_endpointList.end(); ++i) {
-        (*i)->SetSuddenDisconnect(isSuddenDisconnect);
-        (*i)->Stop();
+    for (set<DaemonICEEndpoint>::iterator i = m_endpointList.begin(); i != m_endpointList.end(); ++i) {
+        DaemonICEEndpoint ep = (*i);
+        ep->SetSuddenDisconnect(isSuddenDisconnect);
+        ep->Stop();
     }
     m_endpointListLock.Unlock(MUTEX_CONTEXT);
 }
@@ -2659,18 +2955,19 @@ void DaemonICETransport::JoinAllEndpoints(void) {
      */
     m_endpointListLock.Lock(MUTEX_CONTEXT);
 
+    set<DaemonICEEndpoint> toDelete;
     /*
      * Any authenticating endpoints have been asked to shut down and exit their
      * authentication threads in a previously required Stop().  We need to
      * Join() all of these auth threads here.
      */
-    set<DaemonICEEndpoint*>::iterator it = m_authList.begin();
+    set<DaemonICEEndpoint>::iterator it = m_authList.begin();
     while (it != m_authList.end()) {
-        DaemonICEEndpoint* ep = *it;
+        DaemonICEEndpoint ep = *it;
         m_authList.erase(it);
         m_endpointListLock.Unlock(MUTEX_CONTEXT);
         ep->AuthJoin();
-        delete ep;
+        toDelete.insert(ep);
         m_endpointListLock.Lock(MUTEX_CONTEXT);
         it = m_authList.upper_bound(ep);
     }
@@ -2683,31 +2980,35 @@ void DaemonICETransport::JoinAllEndpoints(void) {
      */
     it = m_endpointList.begin();
     while (it != m_endpointList.end()) {
-        DaemonICEEndpoint* ep = *it;
+        DaemonICEEndpoint ep = *it;
         m_endpointList.erase(it);
         m_endpointListLock.Unlock(MUTEX_CONTEXT);
         ep->Join();
-        delete ep;
+        toDelete.insert(ep);
         m_endpointListLock.Lock(MUTEX_CONTEXT);
         it = m_endpointList.upper_bound(ep);
     }
 
     m_endpointListLock.Unlock(MUTEX_CONTEXT);
+    toDelete.clear();
 }
 
 void DaemonICETransport::ClearPacketStreamMap(void) {
     QCC_DbgPrintf(("%s", __FUNCTION__));
-    /* Deregister  packetStreams from packetEngine before packetStreams are destroyed */
-    pktStreamMapLock.Lock();
-    multimap<String, pair<ICEPacketStream, uint32_t> >::iterator pit = pktStreamMap.begin();
+    /* De-register  packetStreams from packetEngine before packetStreams are destroyed */
+    pktStreamMapLock.Lock(MUTEX_CONTEXT);
+    PacketStreamMap::iterator pit = pktStreamMap.begin();
     while (pit != pktStreamMap.end()) {
-        if (pit->second.second > 0) {
-            pit->second.second = 0;
+        if (!pit->second.second.IsDisconnected()) {
+            /* We need not set the state to disconnected here as we are already in the DaemonICETransport::Stop()
+             * when we get called here */
+            pktStreamMapLock.Unlock(MUTEX_CONTEXT);
             m_packetEngine.RemovePacketStream(pit->second.first);
+            pktStreamMapLock.Lock(MUTEX_CONTEXT);
         }
         ++pit;
     }
-    pktStreamMapLock.Unlock();
+    pktStreamMapLock.Unlock(MUTEX_CONTEXT);
 }
 
 } // namespace ajn

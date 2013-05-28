@@ -183,9 +183,21 @@ DiscoveryManager::DiscoveryManager(BusAttachment& bus) :
     ProximityScanner = new ProximityScanEngine(this);
 #else
     currentProximityIndex = 0;
-    // This will be removed once the framework
-    // to derive proximity information from the kernel is available.
-    InitializeProximity();
+
+    /* Default hard-coded proximity should be "" to avoid false search matches */
+    String staticProximity("");
+    bool attached = false;
+
+    /* Retrieve the static proximity value from the environment variable - if it exists*/
+    qcc::Environ* env = qcc::Environ::GetAppEnviron();
+    staticProximity = env->Find("LINUX_STATIC_PROXIMITY", "");
+
+    if (staticProximity != String("")) {
+        attached = true;
+    }
+
+    InitializeProximity(staticProximity, attached);
+
 #endif
 
     clientLoginBusListener = new ClientLoginBusListener();
@@ -340,14 +352,6 @@ DiscoveryManager::~DiscoveryManager()
     }
 #endif
 
-    //
-    // Delete any callbacks that a user of this class may have set.
-    //
-    if (iceCallback) {
-        delete iceCallback;
-        iceCallback = NULL;
-    }
-
     if (InterfaceUpdateAlarm) {
         delete InterfaceUpdateAlarm;
         InterfaceUpdateAlarm = NULL;
@@ -371,6 +375,14 @@ DiscoveryManager::~DiscoveryManager()
 
     ClearOutboundMessageQueue();
 
+    //
+    // Delete any callbacks that a user of this class may have set.
+    //
+    if (iceCallback) {
+        delete iceCallback;
+        iceCallback = NULL;
+    }
+
     DiscoveryManagerState = IMPL_SHUTDOWN;
 }
 
@@ -392,9 +404,7 @@ void DiscoveryManager::Disconnect(void)
     /* Send LostAdvertisedName for all discovered services because we'll ensure to send a Search
      * Message again on a re-connect and get the latest set of advertisements. Also delete all
      * active sessions */
-    DiscoveryManagerMutex.Lock(MUTEX_CONTEXT);
     ResetDiscoveryState();
-    DiscoveryManagerMutex.Unlock(MUTEX_CONTEXT);
 }
 
 QStatus DiscoveryManager::Init(const String& guid)
@@ -749,7 +759,9 @@ QStatus DiscoveryManager::CancelSearchName(const String& name)
                         QCC_DbgPrintf(("DiscoveryManager::CancelSearchName(): Trying to invoke the iceCallback to clear discovered services with GUID %s corresponding "
                                        "to the find name %s from nameMap\n", remoteDaemonServices_it->remoteGUID.c_str(), name.c_str()));
 
+                        DiscoveryManagerMutex.Unlock(MUTEX_CONTEXT);
                         (*iceCallback)(FOUND, remoteDaemonServices_it->remoteGUID, &wkn, 0);
+                        DiscoveryManagerMutex.Lock(MUTEX_CONTEXT);
                     }
 
                     // Purge the StunAndTurnServerInfo
@@ -976,8 +988,15 @@ void DiscoveryManager::ComposeProximityMessage(ProximityMessage& message)
         message = ProximityScanner->GetScanResults(currentBSSIDList, currentBTMACList);
     }
 #else
-    message = proximity[currentProximityIndex];
-    currentProximityIndex = ((currentProximityIndex + 1) % 3);
+    /* Send a proximity message to the RDVZ server only if we have valid
+     * static proximity value */
+    if (proximity[currentProximityIndex].wifiaps.back().attached) {
+        message = proximity[currentProximityIndex];
+        currentProximityIndex = ((currentProximityIndex + 1) % 3);
+    } else {
+        message.messageType = INVALID_MESSAGE;
+        return;
+    }
 #endif
 
     /* Clear the temporary sent lists and populate them with the content of the current lists */
@@ -1240,9 +1259,7 @@ void* DiscoveryManager::Run(void* arg)
                     } else {
                         if (Connection) {
                             /* Call Disconnect to cleanup any intermediate state */
-                            Connection->Disconnect();
-                            delete Connection;
-                            Connection = NULL;
+                            Disconnect();
                         }
                     }
                 }
@@ -1844,6 +1861,7 @@ QStatus DiscoveryManager::HandleSearchMatchResponse(SearchMatchResponse response
 
     bool found = false;
 
+    DiscoveryManagerMutex.Lock(MUTEX_CONTEXT);
     //
     // See if the well-known name that has been found is in our list of names
     // to be found.
@@ -1921,6 +1939,8 @@ QStatus DiscoveryManager::HandleSearchMatchResponse(SearchMatchResponse response
         }
     }
 
+    DiscoveryManagerMutex.Unlock(MUTEX_CONTEXT);
+
     if (!wkn.empty()) {
         if (iceCallback) {
 
@@ -1939,6 +1959,7 @@ QStatus DiscoveryManager::HandleStartICEChecksResponse(StartICEChecksResponse re
 
     QStatus status = ER_OK;
 
+    DiscoveryManagerMutex.Lock(MUTEX_CONTEXT);
     // Invoke the call back to tell the DaemonICETransport that the Address Candidates message corresponding to a Service
     // has been successfully delivered to the other peer
     multimap<String, SessionEntry>::iterator it;
@@ -1949,6 +1970,7 @@ QStatus DiscoveryManager::HandleStartICEChecksResponse(StartICEChecksResponse re
             break;
         }
     }
+    DiscoveryManagerMutex.Unlock(MUTEX_CONTEXT);
 
     return status;
 }
@@ -1961,6 +1983,7 @@ QStatus DiscoveryManager::HandleMatchRevokedResponse(MatchRevokedResponse respon
 
     QStatus status = ER_OK;
 
+    DiscoveryManagerMutex.Lock(MUTEX_CONTEXT);
     //
     // If deleteall has been set, all the services from the Daemon with GUID peerID
     // should be deleted and the outgoing session maps need to be purged the same way as it is
@@ -2003,7 +2026,9 @@ QStatus DiscoveryManager::HandleMatchRevokedResponse(MatchRevokedResponse respon
 
             QCC_DbgPrintf(("DiscoveryManager::HandleMatchRevokedResponse(): Trying to invoke the iceCallback\n"));
 
+            DiscoveryManagerMutex.Unlock(MUTEX_CONTEXT);
             (*iceCallback)(FOUND, response.peerAddr, NULL, 0);
+            DiscoveryManagerMutex.Lock(MUTEX_CONTEXT);
         }
 
     } else {
@@ -2081,10 +2106,14 @@ QStatus DiscoveryManager::HandleMatchRevokedResponse(MatchRevokedResponse respon
 
                 QCC_DbgPrintf(("DiscoveryManager::HandleMatchRevokedResponse(): Trying to invoke the iceCallback\n"));
 
+                DiscoveryManagerMutex.Unlock(MUTEX_CONTEXT);
                 (*iceCallback)(FOUND, response.peerAddr, &wkn, 0);
+                DiscoveryManagerMutex.Lock(MUTEX_CONTEXT);
             }
         }
     }
+
+    DiscoveryManagerMutex.Unlock(MUTEX_CONTEXT);
 
     return status;
 }
@@ -2093,6 +2122,8 @@ void DiscoveryManager::ResetDiscoveryState(void)
 {
 
     QCC_DbgPrintf(("%s: Trying to invoke found callback to record unavailability of all previously available services", __FUNCTION__));
+
+    DiscoveryManagerMutex.Lock(MUTEX_CONTEXT);
 
     // Remove the discovered entries from the searchMap
     map<String, SearchResponseInfo>::iterator it;
@@ -2111,6 +2142,8 @@ void DiscoveryManager::ResetDiscoveryState(void)
     }
 
     StunAndTurnServerInfo.clear();
+
+    DiscoveryManagerMutex.Unlock(MUTEX_CONTEXT);
 
     while (!guid.empty()) {
         //
@@ -2134,6 +2167,8 @@ QStatus DiscoveryManager::HandleAddressCandidatesResponse(AddressCandidatesRespo
 
     QStatus status = ER_OK;
 
+    DiscoveryManagerMutex.Lock(MUTEX_CONTEXT);
+
     // If the address candidates was sent by a remote client to a service on this daemon, it will have the
     // STUN info. In this case we have to invoke the AllocateICESession callback. Otherwise, we have to
     // invoke the StartICEChecks callback.
@@ -2156,7 +2191,10 @@ QStatus DiscoveryManager::HandleAddressCandidatesResponse(AddressCandidatesRespo
         // Invoke the AllocateICESession callback
         if (iceCallback) {
             QCC_DbgPrintf(("DiscoveryManager::HandleAddressCandidatesResponse(): Invoking the AllocateICESession callback\n"));
+
+            DiscoveryManagerMutex.Unlock(MUTEX_CONTEXT);
             (*iceCallback)(ALLOCATE_ICE_SESSION, response.peerAddr, &wkn, 0xFF);
+            DiscoveryManagerMutex.Lock(MUTEX_CONTEXT);
         }
     } else {
 
@@ -2185,6 +2223,8 @@ QStatus DiscoveryManager::HandleAddressCandidatesResponse(AddressCandidatesRespo
 
     }
 
+    DiscoveryManagerMutex.Unlock(MUTEX_CONTEXT);
+
     return status;
 }
 
@@ -2198,12 +2238,15 @@ QStatus DiscoveryManager::HandlePersistentMessageResponse(Json::Value payload)
     // If there is no callback, we can't tell the user anything about what is
     // going on, so it's pointless to go any further.
     //
+    DiscoveryManagerMutex.Lock(MUTEX_CONTEXT);
     if (!iceCallback) {
         QCC_DbgPrintf(("DiscoveryManager::HandlePersistentMessageResponse(): No callback, so nothing to do\n"));
 
+        DiscoveryManagerMutex.Unlock(MUTEX_CONTEXT);
         // We return an ER_OK because this is not an error caused by the received response
         return status;
     }
+    DiscoveryManagerMutex.Unlock(MUTEX_CONTEXT);
 
     /* Parse the response */
     ResponseMessage response;
@@ -2585,23 +2628,29 @@ QStatus DiscoveryManager::HandleOnDemandMessageResponse(Json::Value payload)
             switch (LastOnDemandMessageSent->messageType) {
             case ADVERTISEMENT:
                 // Update the last sent advertisement list with the contents of the temp sent advertisement list
+                DiscoveryManagerMutex.Lock(MUTEX_CONTEXT);
                 lastSentAdvertiseList.clear();
                 lastSentAdvertiseList = tempSentAdvertiseList;
+                DiscoveryManagerMutex.Unlock(MUTEX_CONTEXT);
                 QCC_DbgPrintf(("DiscoveryManager::HandleOnDemandMessageResponse(): Updated lastSentAdvertiseList with contents of tempSentAdvertiseList"));
                 break;
 
             case SEARCH:
                 // Update the last sent search list with the contents of the temp sent search list
+                DiscoveryManagerMutex.Lock(MUTEX_CONTEXT);
                 lastSentSearchList.clear();
                 lastSentSearchList = tempSentSearchList;
+                DiscoveryManagerMutex.Unlock(MUTEX_CONTEXT);
                 QCC_DbgPrintf(("DiscoveryManager::HandleOnDemandMessageResponse(): Updated lastSentSearchList with contents of tempSentSearchList"));
                 break;
 
             case PROXIMITY:
+                DiscoveryManagerMutex.Lock(MUTEX_CONTEXT);
                 lastSentBSSIDList.clear();
                 lastSentBSSIDList = tempSentBSSIDList;
                 lastSentBTMACList.clear();
                 lastSentBTMACList = tempSentBTMACList;
+                DiscoveryManagerMutex.Unlock(MUTEX_CONTEXT);
                 QCC_DbgPrintf(("DiscoveryManager::HandleOnDemandMessageResponse(): Updated last sent proximity lists with the contents of the temp sent proximity lists"));
                 break;
 

@@ -1,5 +1,5 @@
 /******************************************************************************
- * Copyright 2012, Qualcomm Innovation Center, Inc.
+ * Copyright 2012-2013, Qualcomm Innovation Center, Inc.
  *
  *    Licensed under the Apache License, Version 2.0 (the "License");
  *    you may not use this file except in compliance with the License.
@@ -30,7 +30,7 @@
 #include <alljoyn/MsgArg.h>
 #include <alljoyn/version.h>
 
-#include <Status.h>
+#include <alljoyn/Status.h>
 
 /* Header files included for Google Test Framework */
 #include <gtest/gtest.h>
@@ -50,8 +50,10 @@ class BusAttachmentTest : public testing::Test {
         QStatus status = ER_OK;
         status = bus.Start();
         ASSERT_EQ(ER_OK, status) << "  Actual Status: " << QCC_StatusText(status);
+        ASSERT_FALSE(bus.IsConnected());
         status = bus.Connect(getConnectArg().c_str());
         ASSERT_EQ(ER_OK, status) << "  Actual Status: " << QCC_StatusText(status);
+        ASSERT_TRUE(bus.IsConnected());
     }
 
     virtual void TearDown() {
@@ -60,6 +62,16 @@ class BusAttachmentTest : public testing::Test {
     }
 
 };
+
+TEST_F(BusAttachmentTest, IsConnected)
+{
+    EXPECT_TRUE(bus.IsConnected());
+    QStatus disconnectStatus = bus.Disconnect(getConnectArg().c_str());
+    EXPECT_EQ(ER_OK, disconnectStatus) << "  Actual Status: " << QCC_StatusText(disconnectStatus);
+    if (ER_OK == disconnectStatus) {
+        EXPECT_FALSE(bus.IsConnected());
+    }
+}
 
 TEST_F(BusAttachmentTest, FindName_Join_Self)
 {
@@ -106,6 +118,7 @@ TEST_F(BusAttachmentTest, FindName_Same_Name)
     status = bus.CancelFindAdvertisedName(requestedName);
     EXPECT_EQ(ER_OK, status) << "  Actual Status: " << QCC_StatusText(status);
 }
+
 
 TEST_F(BusAttachmentTest, FindName_Null_Name)
 {
@@ -212,6 +225,143 @@ TEST_F(BusAttachmentTest, find_multiple_names)
     otherBus.Join();
 }
 
+bool foundName1;
+bool foundName2;
+bool foundName3;
+TransportMask transport1;
+TransportMask transport2;
+TransportMask transport3;
+class FindNamesByTransportListener : public BusListener {
+    void FoundAdvertisedName(const char* name, TransportMask transport, const char* namePrefix) {
+        printf("FoundAdvertisedName name=%s  prefix=%s\n", name, namePrefix);
+        if (strcmp(name, "name.x") == 0) {
+            transport1 |= transport;
+            foundName1 = true;
+        }
+        if (strcmp(name, "name.y") == 0) {
+            transport2 |= transport;
+            foundName2 = true;
+        }
+        if (strcmp(name, "name.z") == 0) {
+            transport3 |= transport;
+            foundName3 = true;
+        }
+
+    }
+};
+
+TEST_F(BusAttachmentTest, find_names_by_transport)
+{
+    QStatus status = ER_FAIL;
+    FindNamesByTransportListener testBusListener;
+    bus.RegisterBusListener(testBusListener);
+
+    foundName1 = false;
+    transport1 = 0;
+    foundName2 = false;
+    transport2 = 0;
+    foundName3 = false;
+    transport3 = 0;
+
+    status = bus.FindAdvertisedNameByTransport("name.x", TRANSPORT_TCP);
+    EXPECT_EQ(ER_OK, status) << "  Actual Status: " << QCC_StatusText(status);
+    status = bus.FindAdvertisedNameByTransport("name.y", TRANSPORT_LOCAL);
+    EXPECT_EQ(ER_OK, status) << "  Actual Status: " << QCC_StatusText(status);
+    status = bus.FindAdvertisedNameByTransport("name.z", TRANSPORT_LOCAL);
+    EXPECT_EQ(ER_OK, status) << "  Actual Status: " << QCC_StatusText(status);
+    status = bus.CancelFindAdvertisedNameByTransport("name.z", TRANSPORT_LOCAL);
+    EXPECT_EQ(ER_OK, status) << "  Actual Status: " << QCC_StatusText(status);
+
+    BusAttachment otherBus("BusAttachmentTestOther", true);
+    status = otherBus.Start();
+    EXPECT_EQ(ER_OK, status) << "  Actual Status: " << QCC_StatusText(status);
+    status = otherBus.Connect(getConnectArg().c_str());
+    EXPECT_EQ(ER_OK, status) << "  Actual Status: " << QCC_StatusText(status);
+
+    status = otherBus.AdvertiseName("name.x", TRANSPORT_LOCAL);
+    EXPECT_EQ(ER_OK, status) << "  Actual Status: " << QCC_StatusText(status);
+    status = otherBus.AdvertiseName("name.y", TRANSPORT_ANY);
+    EXPECT_EQ(ER_OK, status) << "  Actual Status: " << QCC_StatusText(status);
+    status = otherBus.AdvertiseName("name.z", TRANSPORT_ANY);
+    EXPECT_EQ(ER_OK, status) << "  Actual Status: " << QCC_StatusText(status);
+
+    //Wait upto 2 seconds for the found name signal to complete.
+    for (int i = 0; i < 200; ++i) {
+        qcc::Sleep(10);
+        if (foundName2) {
+            break;
+        }
+    }
+
+    EXPECT_FALSE(foundName1);
+    EXPECT_TRUE(foundName2);
+    EXPECT_EQ(transport2, TRANSPORT_LOCAL);
+    EXPECT_FALSE(foundName3);
+    //Must Unregister bus listener or the test will segfault
+    bus.UnregisterBusListener(testBusListener);
+
+    otherBus.Stop();
+    otherBus.Join();
+
+}
+
+bool foundQuietAdvertisedName = false;
+class QuietAdvertiseNameListener : public BusListener {
+    void FoundAdvertisedName(const char* name, TransportMask transport, const char* namePrefix) {
+        printf("FoundAdvertisedName name=%s  prefix=%s\n", name, namePrefix);
+        if (strcmp(name, "org.alljoyn.BusNode.test") == 0) {
+            foundQuietAdvertisedName = true;
+        }
+    }
+
+    void LostAdvertisedName(const char* name, TransportMask transport, const char* namePrefix) {
+        printf("LostAdvertisedName name=%s  prefix=%s\n", name, namePrefix);
+        if (strcmp(name, "org.alljoyn.BusNode.test") == 0) {
+            foundQuietAdvertisedName = false;
+        }
+    }
+};
+
+TEST_F(BusAttachmentTest, quiet_advertise_name)
+{
+    QStatus status = ER_FAIL;
+    foundQuietAdvertisedName = false;
+    status = bus.AdvertiseName("quiet@org.alljoyn.BusNode.test", TRANSPORT_ANY);
+    EXPECT_EQ(ER_OK, status);
+
+    BusAttachment otherBus("BusAttachmentTestOther", true);
+    status = otherBus.Start();
+    EXPECT_EQ(ER_OK, status) << "  Actual Status: " << QCC_StatusText(status);
+    status = otherBus.Connect(getConnectArg().c_str());
+    EXPECT_EQ(ER_OK, status) << "  Actual Status: " << QCC_StatusText(status);
+    QuietAdvertiseNameListener testBusListener;
+    otherBus.RegisterBusListener(testBusListener);
+    status = otherBus.FindAdvertisedName("org.alljoyn.BusNode.test");
+    EXPECT_EQ(ER_OK, status) << "  Actual Status: " << QCC_StatusText(status);
+
+    //Wait upto 2 seconds for the found name signal to complete.
+    for (int i = 0; i < 200; ++i) {
+        qcc::Sleep(10);
+        if (foundQuietAdvertisedName) {
+            break;
+        }
+    }
+    EXPECT_TRUE(foundQuietAdvertisedName);
+
+    bus.CancelAdvertiseName("quiet@org.alljoyn.BusNode.test", TRANSPORT_ANY);
+    //Wait upto 2 seconds for the found name signal to complete.
+    for (int i = 0; i < 200; ++i) {
+        qcc::Sleep(10);
+        if (foundQuietAdvertisedName) {
+            break;
+        }
+    }
+    EXPECT_FALSE(foundQuietAdvertisedName);
+    otherBus.UnregisterBusListener(testBusListener);
+    otherBus.Stop();
+    otherBus.Join();
+}
+
 /*
  * listeners and variables used by the JoinSession Test.
  * This test is a mirror of the JUnit test that goes by the same name
@@ -228,12 +378,12 @@ class FindNewNameBusListener : public BusListener, public BusAttachmentTest {
     }
 };
 
-bool sessionAccepted;
-bool sessionJoined;
-bool onJoined;
-QStatus joinSessionStatus;
-int busSessionId;
-int otherBusSessionId;
+bool sessionAccepted = false;
+bool sessionJoined = false;
+bool onJoined = false;
+QStatus joinSessionStatus = ER_FAIL;
+int busSessionId = 0;
+int otherBusSessionId = 0;
 
 class JoinSession_SessionPortListener : public SessionPortListener {
   public:
@@ -266,6 +416,7 @@ class JoinSession_BusListener : public BusListener {
     JoinSession_BusListener(BusAttachment* bus) : bus(bus) { }
 
     void FoundAdvertisedName(const char* name, TransportMask transport, const char* namePrefix) {
+        found = true;
         SessionOpts sessionOpts(SessionOpts::TRAFFIC_MESSAGES, false, SessionOpts::PROXIMITY_ANY, TRANSPORT_ANY);
 
         SessionId sessionId = 0;
@@ -274,13 +425,22 @@ class JoinSession_BusListener : public BusListener {
         // Join session once the AdvertisedName has been found
         joinSessionStatus = bus->JoinSession(name, 42, new SessionListener(), sessionId, sessionOpts);
         otherBusSessionId = sessionId;
-        found = true;
+
     }
     BusAttachment* bus;
 };
 
 TEST_F(BusAttachmentTest, JoinSession) {
     QStatus status = ER_FAIL;
+
+    // Initialize test specific globals
+    sessionAccepted = false;
+    sessionJoined = false;
+    onJoined = false;
+    joinSessionStatus = ER_FAIL;
+    busSessionId = 0;
+    otherBusSessionId = 0;
+
     // Set up SessionOpts
     SessionOpts sessionOpts(SessionOpts::TRAFFIC_MESSAGES, false, SessionOpts::PROXIMITY_ANY, TRANSPORT_ANY);
 
@@ -326,7 +486,7 @@ TEST_F(BusAttachmentTest, JoinSession) {
     EXPECT_TRUE(found);
 
     for (size_t i = 0; i < 200; ++i) {
-        if (!sessionAccepted || !sessionJoined) {
+        if (sessionAccepted && sessionJoined && otherBusSessionId) {
             break;
         }
         qcc::Sleep(5);

@@ -82,12 +82,11 @@ IpNameService::~IpNameService()
     // the main thread, it is possible that other transport threads will also
     // be calling.  Like in hunting rabbits, We've got to be very, very careful.
     //
-    //
     // First, make sure no callbacks leak out of the private implementation
-    // during this critical time by turning off ALL callbacks to all transports.
+    // during this critical time by turning off ALL callbacks to ALL transports.
     //
     if (m_pimpl) {
-        m_pimpl->SetCallback(NULL);
+        m_pimpl->ClearCallbacks();
     }
 
     //
@@ -290,7 +289,41 @@ void IpNameService::SetCallback(TransportMask transportMask,
     }
 
     ASSERT_STATE("SetCallback");
-    m_pimpl->SetCallback(/* transportMask, */ cb);
+    m_pimpl->SetCallback(transportMask, cb);
+}
+
+QStatus IpNameService::CreateVirtualInterface(const qcc::IfConfigEntry& entry)
+{
+    //
+    // If the entry gate has been closed, we do not allow an OpenInterface to
+    // actually open anything.  The singleton is going away and so we assume we
+    // are running __run_exit_handlers() so main() has returned.  We are
+    // definitely shutting down, and the process is going to exit, so tricking
+    // callers who may be temporarily running is okay.
+    //
+    if (m_destroyed) {
+        return ER_OK;
+    }
+
+    ASSERT_STATE("CreateVirtualInterface");
+    return m_pimpl->CreateVirtualInterface(entry);
+}
+
+QStatus IpNameService::DeleteVirtualInterface(const qcc::String& ifceName)
+{
+    //
+    // If the entry gate has been closed, we do not allow an OpenInterface to
+    // actually open anything.  The singleton is going away and so we assume we
+    // are running __run_exit_handlers() so main() has returned.  We are
+    // definitely shutting down, and the process is going to exit, so tricking
+    // callers who may be temporarily running is okay.
+    //
+    if (m_destroyed) {
+        return ER_OK;
+    }
+
+    ASSERT_STATE("DeleteVirtualInterface");
+    return m_pimpl->DeleteVirtualInterface(ifceName);
 }
 
 QStatus IpNameService::OpenInterface(TransportMask transportMask, const qcc::String& name)
@@ -307,7 +340,7 @@ QStatus IpNameService::OpenInterface(TransportMask transportMask, const qcc::Str
     }
 
     ASSERT_STATE("OpenInterface");
-    return m_pimpl->OpenInterface(/* transportMask, */ name);
+    return m_pimpl->OpenInterface(transportMask, name);
 }
 
 QStatus IpNameService::OpenInterface(TransportMask transportMask, const qcc::IPAddress& address)
@@ -324,7 +357,7 @@ QStatus IpNameService::OpenInterface(TransportMask transportMask, const qcc::IPA
     }
 
     ASSERT_STATE("OpenInterface");
-    return m_pimpl->OpenInterface(/* transportMask, */ address);
+    return m_pimpl->OpenInterface(transportMask, address);
 }
 
 QStatus IpNameService::CloseInterface(TransportMask transportMask, const qcc::String& name)
@@ -341,7 +374,7 @@ QStatus IpNameService::CloseInterface(TransportMask transportMask, const qcc::St
     }
 
     ASSERT_STATE("CloseInterface");
-    return m_pimpl->CloseInterface(/* transportMask, */ name);
+    return m_pimpl->CloseInterface(transportMask, name);
 }
 
 QStatus IpNameService::CloseInterface(TransportMask transportMask, const qcc::IPAddress& address)
@@ -357,12 +390,14 @@ QStatus IpNameService::CloseInterface(TransportMask transportMask, const qcc::IP
         return ER_OK;
     }
     ASSERT_STATE("CloseInterface");
-    return m_pimpl->CloseInterface(/* transportMask, */ address);
+    return m_pimpl->CloseInterface(transportMask, address);
 }
 
 QStatus IpNameService::Enable(TransportMask transportMask,
                               uint16_t reliableIPv4Port, uint16_t reliableIPv6Port,
-                              uint16_t unreliableIPv4Port, uint16_t unreliableIPv6Port)
+                              uint16_t unreliableIPv4Port, uint16_t unreliableIPv6Port,
+                              bool enableReliableIPv4, bool enableReliableIPv6,
+                              bool enableUnreliableIPv4, bool enableUnreliableIPv6)
 {
     //
     // If the entry gate has been closed, we do not allow an Enable to actually
@@ -376,7 +411,8 @@ QStatus IpNameService::Enable(TransportMask transportMask,
     }
 
     ASSERT_STATE("Enable");
-    m_pimpl->Enable(transportMask, reliableIPv4Port, reliableIPv6Port, unreliableIPv4Port, unreliableIPv6Port);
+    m_pimpl->Enable(transportMask, reliableIPv4Port, reliableIPv6Port, unreliableIPv4Port, unreliableIPv6Port,
+                    enableReliableIPv4, enableUnreliableIPv4, enableReliableIPv6, enableUnreliableIPv6);
     return ER_OK;
 }
 
@@ -414,7 +450,7 @@ QStatus IpNameService::FindAdvertisedName(TransportMask transportMask, const qcc
     }
 
     ASSERT_STATE("FindAdvertisedName");
-    return m_pimpl->Locate(/* transportMask, */ prefix);
+    return m_pimpl->FindAdvertisedName(transportMask, prefix);
 }
 
 QStatus IpNameService::CancelFindAdvertisedName(TransportMask transportMask, const qcc::String& prefix)
@@ -422,7 +458,7 @@ QStatus IpNameService::CancelFindAdvertisedName(TransportMask transportMask, con
     return ER_OK;
 }
 
-QStatus IpNameService::AdvertiseName(TransportMask transportMask, const qcc::String& wkn)
+QStatus IpNameService::AdvertiseName(TransportMask transportMask, const qcc::String& wkn, bool quietly)
 {
     //
     // If the entry gate has been closed, we do not allow an AdvertiseName to
@@ -436,7 +472,7 @@ QStatus IpNameService::AdvertiseName(TransportMask transportMask, const qcc::Str
     }
 
     ASSERT_STATE("AdvertiseName");
-    return m_pimpl->AdvertiseName(transportMask, wkn);
+    return m_pimpl->AdvertiseName(transportMask, wkn, quietly);
 }
 
 QStatus IpNameService::CancelAdvertiseName(TransportMask transportMask, const qcc::String& wkn)
@@ -454,6 +490,24 @@ QStatus IpNameService::CancelAdvertiseName(TransportMask transportMask, const qc
 
     ASSERT_STATE("CancelAdvertiseName");
     return m_pimpl->CancelAdvertiseName(transportMask, wkn);
+}
+
+QStatus IpNameService::OnProcSuspend()
+{
+    if (m_destroyed) {
+        return ER_OK;
+    }
+    ASSERT_STATE("OnProcSuspend");
+    return m_pimpl->OnProcSuspend();
+}
+
+QStatus IpNameService::OnProcResume()
+{
+    if (m_destroyed) {
+        return ER_OK;
+    }
+    ASSERT_STATE("OnProcResume");
+    return m_pimpl->OnProcResume();
 }
 
 } // namespace ajn

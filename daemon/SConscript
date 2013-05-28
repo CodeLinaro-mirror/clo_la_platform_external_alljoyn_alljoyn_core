@@ -1,4 +1,4 @@
-# Copyright 2010 - 2012, Qualcomm Innovation Center, Inc.
+# Copyright 2010 - 2013, Qualcomm Innovation Center, Inc.
 # 
 #    Licensed under the Apache License, Version 2.0 (the "License");
 #    you may not use this file except in compliance with the License.
@@ -18,9 +18,12 @@ from os.path import basename
 
 if env['OS'] == "darwin":
     # Darwin has its own version of the daemon transport
-    srcs = [ f for f in env.Glob('*.cc') + env.Glob('*.c') + env.Glob(env['OS'] + '/DaemonTransport.cc')]
+    srcs = [ f for f in env.Glob('*.cc') + env.Glob('*.c') + [env['OS'] + '/DaemonTransport.cc']]
 else:
-    srcs = [ f for f in env.Glob('*.cc') + env.Glob('*.c') + env.Glob(env['OS_GROUP'] + '/DaemonTransport.cc')]
+    srcs = [ f for f in env.Glob('*.cc') + env.Glob('*.c') + [env['OS_GROUP'] + '/DaemonTransport.cc']]
+
+if env['OS'] != "android":
+    srcs += [env['OS_GROUP'] + '/PermissionMgr.cc']
 
 # scattergather sources
 	
@@ -50,7 +53,7 @@ if env['OS_GROUP'] == 'winrt':
     env.Append(CPPPATH=['OS_GROUP'])
 
 # Add in bluetooth support
-if env['OS'] == 'android_donut' or env['OS'] =="darwin" or env['OS_GROUP']=='winrt' or env['OS_GROUP'] == "windows":
+if env['OS'] =="darwin" or env['OS_GROUP']=='winrt' or env['OS_GROUP'] == "windows":
     # bluetooth not supported on this platform
     daemon_objs = base_objs;
     pass

@@ -40,7 +40,7 @@
 
 #include "Transport.h"
 #include "RemoteEndpoint.h"
-#include "Status.h"
+#include <alljoyn/Status.h>
 #include "DiscoveryManager.h"
 #include "ICESessionListener.h"
 #include "PeerCandidateListener.h"
@@ -50,24 +50,25 @@
 
 using namespace qcc;
 
+// Maximum time in milli seconds that the DaemonICETransport will wait for a connect/allocate session
+// to succeed
+const uint64_t ICE_CONNECT_TIMEOUT = 28000;
 
-// Maximum time in milli seconds that an AllJoyn Client connect request will wait to
-// receive the candidates from the Service on the remote daemon.
-// Units in ms
+// Maximum time in milli seconds that the DaemonICETransport will wait before removing an ICEPacketStream from the
+// PacketEngine after the last PacketEngineStream associated with it has been disconnected
 // PPN - Need to review this time
-const uint32_t ICE_CLIENT_SESSION_WAIT_TIMEOUT = 15000;
+const uint64_t ICE_PACKET_STREAM_REMOVE_INTERVAL = 3000;
 
-// Maximum time in milli seconds that the DaemonICETransport will wait for the ICESession to allocate an ICE session
-// PPN - Need to review this time
-const uint32_t ICE_ALLOCATE_SESSION_WAIT_TIMEOUT = 15000;
+#define IsICEConnectTimedOut(timeout) (timeout <= GetTimestamp64())
 
-// Maximum time in milli seconds that the DaemonICETransport will wait to receive the new refreshed tokens
-// PPN - Need to review this time
-const uint32_t ICE_REFRESH_TOKENS_WAIT_TIMEOUT = 15000;
+#define ICEConnectTimeout(timeout) (uint32_t)(timeout - GetTimestamp64())
+
+#define InitialICEConnectTimeout() (GetTimestamp64() + ICE_CONNECT_TIMEOUT)
 
 namespace ajn {
 
-class DaemonICEEndpoint;
+class _DaemonICEEndpoint;
+typedef qcc::ManagedObj<_DaemonICEEndpoint> DaemonICEEndpoint;
 
 /* Class providing a callback mechanism used by the ICESession to notify updates to the DaemonICETransport */
 class ICESessionListenerImpl : public ICESessionListener {
@@ -83,11 +84,22 @@ class ICESessionListenerImpl : public ICESessionListener {
 
     ICESession::ICESessionState GetState() { return state; }
 
-    QStatus Wait()
+    QStatus Wait(uint32_t timeout)
     {
-        QStatus status = Event::Wait(waitEvent, ICE_ALLOCATE_SESSION_WAIT_TIMEOUT);
+        vector<Event*> checkEvents, signaledEvents;
+
+        checkEvents.push_back(&((Thread::GetThread())->GetStopEvent()));
+        checkEvents.push_back(&waitEvent);
+
+        QStatus status = Event::Wait(checkEvents, signaledEvents, timeout);
         if (ER_OK == status) {
-            waitEvent.ResetEvent();
+            for (vector<Event*>::iterator i = signaledEvents.begin(); i != signaledEvents.end(); ++i) {
+                if (*i == &((Thread::GetThread())->GetStopEvent())) {
+                    status = ER_STOPPING_THREAD;
+                } else if (*i == &waitEvent) {
+                    waitEvent.ResetEvent();
+                }
+            }
         }
         return status;
     }
@@ -118,11 +130,23 @@ class PeerCandidateListenerImpl : public PeerCandidateListener {
         pwd = ice_pwd;
     }
 
-    QStatus Wait()
+    QStatus Wait(uint32_t timeout)
     {
-        QStatus status = Event::Wait(waitEvent, ICE_CLIENT_SESSION_WAIT_TIMEOUT);
+        vector<Event*> checkEvents, signaledEvents;
+
+        checkEvents.push_back(&((Thread::GetThread())->GetStopEvent()));
+        checkEvents.push_back(&waitEvent);
+
+        QStatus status = Event::Wait(checkEvents, signaledEvents, timeout);
+
         if (ER_OK == status) {
-            waitEvent.ResetEvent();
+            for (vector<Event*>::iterator i = signaledEvents.begin(); i != signaledEvents.end(); ++i) {
+                if (*i == &((Thread::GetThread())->GetStopEvent())) {
+                    status = ER_STOPPING_THREAD;
+                } else if (*i == &waitEvent) {
+                    waitEvent.ResetEvent();
+                }
+            }
         }
         return status;
     }
@@ -140,7 +164,7 @@ class TokenRefreshListenerImpl : public TokenRefreshListener {
 
     TokenRefreshListenerImpl() : waitEvent(), acct(), pwd(), expiryTime(0), recvTime(0) { }
 
-    void SetTokens(String newAcct, String newPwd, uint32_t recvtime, uint32_t expTime)
+    void SetTokens(String newAcct, String newPwd, uint64_t recvtime, uint32_t expTime)
     {
         acct = newAcct;
         pwd = newPwd;
@@ -149,7 +173,7 @@ class TokenRefreshListenerImpl : public TokenRefreshListener {
         waitEvent.SetEvent();
     }
 
-    void GetTokens(String& newAcct, String& newPwd, uint32_t& recvtime, uint32_t& expTime)
+    void GetTokens(String& newAcct, String& newPwd, uint64_t& recvtime, uint32_t& expTime)
     {
         newAcct = acct;
         newPwd = pwd;
@@ -157,9 +181,9 @@ class TokenRefreshListenerImpl : public TokenRefreshListener {
         expTime = expiryTime;
     }
 
-    QStatus Wait()
+    QStatus Wait(uint32_t timeout)
     {
-        QStatus status = Event::Wait(waitEvent, ICE_REFRESH_TOKENS_WAIT_TIMEOUT);
+        QStatus status = Event::Wait(waitEvent, timeout);
         if (ER_OK == status) {
             waitEvent.ResetEvent();
         }
@@ -171,7 +195,7 @@ class TokenRefreshListenerImpl : public TokenRefreshListener {
     String acct;
     String pwd;
     uint32_t expiryTime;
-    uint32_t recvTime;
+    uint64_t recvTime;
 };
 
 /**
@@ -183,8 +207,8 @@ class TokenRefreshListenerImpl : public TokenRefreshListener {
  * versions revolves around routing and discovery. This class provides a
  * specialization of class Transport for use by daemons.
  */
-class DaemonICETransport : public Transport, public RemoteEndpoint::EndpointListener, public Thread, public AlarmListener, public PacketEngineListener {
-    friend class DaemonICEEndpoint;
+class DaemonICETransport : public Transport, public _RemoteEndpoint::EndpointListener, public Thread, public AlarmListener, public PacketEngineListener {
+    friend class _DaemonICEEndpoint;
 
   public:
 
@@ -260,7 +284,7 @@ class DaemonICETransport : public Transport, public RemoteEndpoint::EndpointList
      *      - ER_OK if successful.
      *      - an error status otherwise.
      */
-    QStatus Connect(const char* connectSpec, const SessionOpts& opts, BusEndpoint** newep);
+    QStatus Connect(const char* connectSpec, const SessionOpts& opts, BusEndpoint& newep);
 
     /**
      * Disconnect from a specified AllJoyn/DBus address.
@@ -338,11 +362,12 @@ class DaemonICETransport : public Transport, public RemoteEndpoint::EndpointList
      * Start advertising a well-known name with the given quality of service.
      *
      * @param advertiseName   Well-known name to add to list of advertised names.
+     * @param quietly         Advertise the name quietly
      * @return
      *      - ER_OK if successful.
      *      - an error status otherwise.
      */
-    QStatus EnableAdvertisement(const String& advertiseName);
+    QStatus EnableAdvertisement(const String& advertiseName, bool quietly);
 
     /**
      * Stop advertising a well-known name with a given quality of service.
@@ -399,7 +424,7 @@ class DaemonICETransport : public Transport, public RemoteEndpoint::EndpointList
      *
      * @param endpoint   DaemonICEEndpoint instance that has exited.
      */
-    void EndpointExit(RemoteEndpoint* endpoint);
+    void EndpointExit(RemoteEndpoint& endpoint);
 
     struct AlarmContext {
 
@@ -431,7 +456,7 @@ class DaemonICETransport : public Transport, public RemoteEndpoint::EndpointList
      *
      * @return  true if the tokens have not expired, false otherwise.
      */
-    QStatus GetNewTokensFromServer(bool client, STUNServerInfo& stunInfo, String remotePeerAddress);
+    QStatus GetNewTokensFromServer(bool client, STUNServerInfo& stunInfo, String remotePeerAddress, uint32_t timeout);
 
     /**
      * @internal
@@ -473,8 +498,8 @@ class DaemonICETransport : public Transport, public RemoteEndpoint::EndpointList
     ICEManager m_iceManager;                                       /**< The ICE Manager used for managing ICE operations */
     bool m_stopping;                                               /**< True if Stop() has been called but endpoints still exist */
     TransportListener* m_listener;                                 /**< Registered TransportListener */
-    std::set<DaemonICEEndpoint*> m_authList;                       /**< Set of authenticating endpoints */
-    std::set<DaemonICEEndpoint*> m_endpointList;                   /**< Set of active endpoints */
+    std::set<DaemonICEEndpoint> m_authList;                        /**< Set of authenticating endpoints */
+    std::set<DaemonICEEndpoint> m_endpointList;                    /**< Set of active endpoints */
     Mutex m_endpointListLock;                                      /**< Mutex that protects the endpoint and auth lists */
 
     ///< Event that indicates that a new AllocateICESession request has been received.
@@ -489,9 +514,6 @@ class DaemonICETransport : public Transport, public RemoteEndpoint::EndpointList
      * List of the GUIDs of the remote daemons trying to connected to this daemon.
      */
     list<String> IncomingICESessions;
-
-
-    ICESessionListenerImpl iceListener;
 
     /** AllocateICESessionThread handles a AllocateICESession request from a remote client on a separate thread */
     class AllocateICESessionThread : public Thread, public ThreadListener {
@@ -525,6 +547,13 @@ class DaemonICETransport : public Transport, public RemoteEndpoint::EndpointList
 
     /**
      * @internal
+     * @brief Delete the AllocateICESessionThread specified by threadPtr
+     * and remove it from the allocateICESessionThreads list
+     */
+    void DeleteAllocateICESessionThread(Thread* threadPtr);
+
+    /**
+     * @internal
      * @brief Thread entry point.
      *
      * @param arg  Unused thread entry arg.
@@ -537,7 +566,7 @@ class DaemonICETransport : public Transport, public RemoteEndpoint::EndpointList
      *
      * @param conn Pointer to the DaemonICEEndpoint that completed authentication.
      */
-    void Authenticated(DaemonICEEndpoint* conn);
+    void Authenticated(DaemonICEEndpoint& conn);
 
     /**
      * @internal
@@ -580,10 +609,6 @@ class DaemonICETransport : public Transport, public RemoteEndpoint::EndpointList
      * @param icePacketStream   ICEPacketStream
      */
     void SendSTUNKeepAliveAndTURNRefreshRequest(ICEPacketStream& icePacketStream);
-
-    ICEPacketStream* AcquireICEPacketStream(const qcc::String& connectSpec);
-
-    QStatus AcquireICEPacketStreamByPointer(ICEPacketStream* icePacketStream);
 
     void ReleaseICEPacketStream(const ICEPacketStream& icePktStream);
 
@@ -661,8 +686,89 @@ class DaemonICETransport : public Transport, public RemoteEndpoint::EndpointList
     /* Timer used to handle the alarms */
     Timer daemonICETransportTimer;
 
+    /* Connection state of the ICEPacketStream */
+    enum ICEPacketStreamConnectionState {
+
+        /* Disconnected */
+        ICE_PACKET_STREAM_DISCONNECTED = 0,
+
+        /* Connecting */
+        ICE_PACKET_STREAM_CONNECTING,
+
+        /* Connected */
+        ICE_PACKET_STREAM_CONNECTED,
+
+        /* Disconnecting */
+        ICE_PACKET_STREAM_DISCONNECTING
+
+    };
+
+    /* Structure holding information about an ICEPacketStream */
+    typedef struct _ICEPacketStreamInfo {
+
+        /* Reference count on the ICEPacketStream */
+        uint32_t refCount;
+
+        /* Connection state of the ICEPacketStream */
+        ICEPacketStreamConnectionState connState;
+
+        /* Timestamp recorded at the start of a disconnect procedure on the ICEPacketStream */
+        uint64_t disconnectingTimestamp;
+
+        /* Pointer to the AllocateICESessionThread that created the packetStream corresponding to this
+         * entry */
+        AllocateICESessionThread* allocateICESessionThreadPtr;
+
+        /* Default constructor */
+        _ICEPacketStreamInfo() : refCount(0), connState(ICE_PACKET_STREAM_DISCONNECTED), disconnectingTimestamp(0), allocateICESessionThreadPtr(NULL) { }
+
+        /* Destructor */
+        ~_ICEPacketStreamInfo() { }
+
+        /* Parameterized constructor */
+        _ICEPacketStreamInfo(uint32_t count, ICEPacketStreamConnectionState state) : refCount(count), connState(state), disconnectingTimestamp(0), allocateICESessionThreadPtr(NULL) { }
+
+        /* Parameterized constructor */
+        _ICEPacketStreamInfo(uint32_t count, ICEPacketStreamConnectionState state, AllocateICESessionThread* threadPtr) : refCount(count), connState(state), disconnectingTimestamp(0), allocateICESessionThreadPtr(threadPtr) { }
+
+        /* Returns true if the ICEPacketStream connection status is connected */
+        bool IsConnected(void) { return(connState == ICE_PACKET_STREAM_CONNECTED); }
+
+        /* Returns true if the ICEPacketStream connection status is disconnected */
+        bool IsDisconnected(void) { return(connState == ICE_PACKET_STREAM_DISCONNECTED); }
+
+        /* Returns true if the ICEPacketStream connection status is connecting */
+        bool IsConnecting(void) { return (connState == ICE_PACKET_STREAM_CONNECTING); };
+
+        /* Returns true if the ICEPacketStream connection status is disconnecting */
+        bool IsDisconnecting(void) { return(connState == ICE_PACKET_STREAM_DISCONNECTING); }
+
+        /* Set the ICEPacketStream connection status to connected */
+        void SetConnected(void) {
+            connState = ICE_PACKET_STREAM_CONNECTED;
+            disconnectingTimestamp = 0;
+        }
+
+        /* Set the ICEPacketStream connection status to disconnected */
+        void SetDisconnected(void) {
+            connState = ICE_PACKET_STREAM_DISCONNECTED;
+            disconnectingTimestamp = 0;
+        }
+
+        /* Set the ICEPacketStream connection status to disconnecting and record the current time stamp as the disconnectTimestamp*/
+        void SetDisconnecting(void) {
+            connState = ICE_PACKET_STREAM_DISCONNECTING;
+            disconnectingTimestamp = GetTimestamp64();
+        }
+
+    } ICEPacketStreamInfo;
+
+    ICEPacketStream* AcquireICEPacketStream(const qcc::String& connectSpec, ICEPacketStreamInfo** pktStreamInfoPtr);
+
+    QStatus AcquireICEPacketStreamByPointer(ICEPacketStream* icePacketStream, ICEPacketStreamInfo** pktStreamInfoPtr);
+
     qcc::Mutex pktStreamMapLock;
-    typedef std::multimap<qcc::String, std::pair<ICEPacketStream, uint32_t> > PacketStreamMap;
+    typedef std::multimap<qcc::String, std::pair<ICEPacketStream, ICEPacketStreamInfo> > PacketStreamMap;
     PacketStreamMap pktStreamMap;
 };
 

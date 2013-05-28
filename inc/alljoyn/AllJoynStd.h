@@ -32,7 +32,7 @@
 #define QCC_MODULE  "ALLJOYN"
 
 /** Daemon-to-daemon protocol version number */
-#define ALLJOYN_PROTOCOL_VERSION  3
+#define ALLJOYN_PROTOCOL_VERSION  6
 
 namespace ajn {
 
@@ -308,6 +308,43 @@ QStatus CreateInterfaces(BusAttachment& bus);          /**< Create the org.alljo
 #define ALLJOYN_ALIASUNIXUSER_REPLY_NO_SUPPORT       3   /**< AliasUnixUser reply: Failed*/
 // @}
 
+/**
+ * @name org.alljoyn.Bus.OnAppSuspend
+ *  Interface: org.alljoyn.Bus
+ *  Method: OnAppSuspend()
+ *
+ *  Input params:
+ *     None
+ *
+ *  Output params:
+ *     disposition - One of the ALLJOYN_ONAPPSUSPEND_* dispositions listed below
+ *
+ */
+// @{
+/* org.alljoyn.Bus.OnAppSuspend */
+#define ALLJOYN_ONAPPSUSPEND_REPLY_SUCCESS           1   /**< OnAppSuspend reply: Success */
+#define ALLJOYN_ONAPPSUSPEND_REPLY_FAILED            2   /**< OnAppSuspend reply: Failed */
+#define ALLJOYN_ONAPPSUSPEND_REPLY_NO_SUPPORT        3   /**< OnAppSuspend reply: Not Supported */
+// @}
+
+/**
+ * @name org.alljoyn.Bus.OnAppResume
+ *  Interface: org.alljoyn.Bus
+ *  Method: OnAppResume()
+ *
+ *  Input params:
+ *     None
+ *
+ *  Output params:
+ *     disposition - One of the ALLJOYN_ONAPPRESUME_* dispositions listed below
+ *
+ */
+// @{
+/* org.alljoyn.Bus.OnAppResume */
+#define ALLJOYN_ONAPPRESUME_REPLY_SUCCESS           1   /**< OnAppResume reply: Success */
+#define ALLJOYN_ONAPPRESUME_REPLY_FAILED            2   /**< OnAppResume reply: Failed */
+#define ALLJOYN_ONAPPRESUME_REPLY_NO_SUPPORT        3   /**< OnAppResume reply: Not Supported */
+// @}
 
 /**
  * Collection of Session Port numbers defined for org.alljoyn endpoint.
@@ -315,6 +352,27 @@ QStatus CreateInterfaces(BusAttachment& bus);          /**< Create the org.alljo
 // @{
 #define ALLJOYN_BTCONTROLLER_SESSION_PORT 0x0001  /**< Session port used by BT topology manager (daemon-to-daemon use only) */
 // @}
+
+/**
+ * @name org.alljoyn.Bus.CancelSessionlessMessage
+ *  Interface: org.alljoyn.Bus
+ *  Method: CancelSessionlessMessage(uint32_t serialNubmer)
+ *
+ *  Input params:
+ *     serialNumber - Serial number of the message to remove from the store/forward cache.
+ *
+ *  Output params:
+ *     disposition - One of the ALLJOYN_CANCELSESSIONLESS_* dispositions listed below
+ *
+ */
+// @{
+/* org.alljoyn.Bus.CancelSessionlessMessage */
+#define ALLJOYN_CANCELSESSIONLESS_REPLY_SUCCESS      1   /**< CancelSessionlessMessage reply: Success */
+#define ALLJOYN_CANCELSESSIONLESS_REPLY_NO_SUCH_MSG  2   /**< CancelSessionlessMessage reply: Message with given serial num not found */
+#define ALLJOYN_CANCELSESSIONLESS_REPLY_NOT_ALLOWED  3   /**< CancelSessionlessMessage reply: Caller is not allowed to cancel msg */
+#define ALLJOYN_CANCELSESSIONLESS_REPLY_FAILED       4   /**< CancelSessionlessMessage reply: Failed for unspecified reason */
+// @}
+
 }
 
 #undef QCC_MODULE

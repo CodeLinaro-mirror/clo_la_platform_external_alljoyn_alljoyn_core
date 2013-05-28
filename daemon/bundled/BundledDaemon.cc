@@ -34,7 +34,7 @@
 
 #include <alljoyn/BusAttachment.h>
 
-#include <Status.h>
+#include <alljoyn/Status.h>
 
 #include "Bus.h"
 #include "BusController.h"
@@ -42,9 +42,18 @@
 #include "Transport.h"
 #include "TCPTransport.h"
 #include "NullTransport.h"
+#include "PasswordManager.h"
 
 #if defined(QCC_OS_ANDROID) || defined(QCC_OS_LINUX) || defined(QCC_OS_DARWIN) || defined(QCC_OS_WINRT)
 #include "DaemonICETransport.h"
+#endif
+
+#if defined(QCC_OS_WINRT)
+#include "ProximityTransport.h"
+#endif
+
+#if defined(QCC_OS_ANDROID)
+//#include "android/WFDTransport.h"
 #endif
 
 #define QCC_MODULE "ALLJOYN_DAEMON"
@@ -57,15 +66,23 @@ static const char bundledConfig[] =
     "<busconfig>"
     "  <type>alljoyn_bundled</type>"
     "  <listen>tcp:r4addr=0.0.0.0,r4port=0</listen>"
+#if defined(QCC_OS_ANDROID)
+//    "  <listen>wfd:r4addr=0.0.0.0,r4port=9956</listen>"
+#endif
     "  <limit auth_timeout=\"5000\"/>"
     "  <limit max_incomplete_connections=\"4\"/>"
     "  <limit max_completed_connections=\"16\"/>"
+    "  <limit max_untrusted_clients=\"0\"/>"
+    "  <property restrict_untrusted_clients=\"true\"/>"
     "  <ip_name_service>"
     "    <property interfaces=\"*\"/>"
     "    <property disable_directed_broadcast=\"false\"/>"
     "    <property enable_ipv4=\"true\"/>"
     "    <property enable_ipv6=\"true\"/>"
     "  </ip_name_service>"
+    "  <tcp>"
+//    "    <property router_advertisement_prefix=\"org.alljoyn.BusNode.\"/>"
+    "  </tcp>"
 #if defined(QCC_OS_ANDROID) || defined(QCC_OS_LINUX) || defined(QCC_OS_DARWIN) || defined(QCC_OS_WINRT)
     "  <listen>ice:</listen>"
     "  <ice>"
@@ -79,7 +96,42 @@ static const char bundledConfig[] =
     "    <property enable_ipv6=\"false\"/>"
     "  </ice_discovery_manager>"
 #endif
+#if defined(QCC_OS_WINRT)
+//    "  <listen>proximity:addr=0::0,port=0,family=ipv6</listen>"
+#endif
     "</busconfig>";
+
+
+class ClientAuthListener : public AuthListener {
+  public:
+
+    ClientAuthListener() : AuthListener(), maxAuth(2) { }
+
+  private:
+
+    bool RequestCredentials(const char* authMechanism, const char* authPeer, uint16_t authCount, const char* userId, uint16_t credMask, Credentials& creds) {
+
+        if (authCount > maxAuth) {
+            return false;
+        }
+
+        printf("RequestCredentials for authenticating %s using mechanism %s\n", authPeer, authMechanism);
+
+        if (strcmp(authMechanism, PasswordManager::GetAuthMechanism().c_str()) == 0) {
+            if (credMask & AuthListener::CRED_PASSWORD) {
+                creds.SetPassword(PasswordManager::GetPassword());
+            }
+            return true;
+        }
+        return false;
+    }
+
+    void AuthenticationComplete(const char* authMechanism, const char* authPeer, bool success) {
+        QCC_DbgPrintf(("Authentication %s %s\n", authMechanism, success ? "succesful" : "failed"));
+    }
+
+    uint32_t maxAuth;
+};
 
 class BundledDaemon : public DaemonLauncher, public TransportFactoryContainer {
 
@@ -110,6 +162,7 @@ class BundledDaemon : public DaemonLauncher, public TransportFactoryContainer {
     bool stopping;
     Bus* ajBus;
     BusController* ajBusController;
+    ClientAuthListener authListener;
     Mutex lock;
     std::set<NullTransport*> transports;
 };
@@ -270,6 +323,13 @@ QStatus BundledDaemon::Start(NullTransport* nullTransport)
 #if defined(QCC_OS_ANDROID) || defined(QCC_OS_LINUX) || defined(QCC_OS_DARWIN) || defined(QCC_OS_WINRT)
             Add(new TransportFactory<DaemonICETransport>(DaemonICETransport::TransportName, false));
 #endif
+#if defined(QCC_OS_WINRT)
+//            Add(new TransportFactory<ProximityTransport>(ProximityTransport::TransportName, false));
+#endif
+#if defined(QCC_OS_ANDROID)
+//            QCC_DbgPrintf(("adding WFD transport"));
+//            Add(new TransportFactory<WFDTransport>(WFDTransport::TransportName, false));
+#endif
             transportsInitialized = true;
         }
         QCC_DbgPrintf(("Starting bundled daemon bus attachment"));
@@ -277,7 +337,12 @@ QStatus BundledDaemon::Start(NullTransport* nullTransport)
          * Create and start the daemon
          */
         ajBus = new Bus("bundled-daemon", *this, listenSpecs.c_str());
-        ajBusController = new BusController(*ajBus);
+        if (PasswordManager::GetAuthMechanism() != "ANONYMOUS" && PasswordManager::GetPassword() != "") {
+            ajBusController = new BusController(*ajBus, &authListener);
+        } else {
+            ajBusController = new BusController(*ajBus, NULL);
+        }
+
         status = ajBusController->Init(listenSpecs);
         if (ER_OK != status) {
             goto ErrorExit;
@@ -294,6 +359,7 @@ QStatus BundledDaemon::Start(NullTransport* nullTransport)
     transports.insert(nullTransport);
 
     lock.Unlock(MUTEX_CONTEXT);
+
     return ER_OK;
 
 ErrorExit:
@@ -312,8 +378,9 @@ void BundledDaemon::Join()
 {
     QCC_DbgPrintf(("BundledDaemon::Join"));
     lock.Lock(MUTEX_CONTEXT);
-    if (transports.empty() && ajBus) {
+    if (transports.empty() && ajBus && ajBusController) {
         QCC_DbgPrintf(("Joining bundled daemon bus attachment"));
+        ajBusController->Join();
         delete ajBusController;
         ajBusController = NULL;
         delete ajBus;
@@ -338,8 +405,8 @@ QStatus BundledDaemon::Stop(NullTransport* nullTransport)
          * after Join() has been called.
          */
         stopping = true;
-        if (ajBus) {
-            status = ajBus->Stop();
+        if (ajBusController) {
+            status = ajBusController->Stop();
         }
     }
     lock.Unlock(MUTEX_CONTEXT);

@@ -1,7 +1,7 @@
 
 
 #include <stdio.h>
-#include "Status.h"
+#include <Status.h>
 
 #define CASE(_status) case _status: return #_status 
     
@@ -80,6 +80,8 @@ const char* QCC_StatusText(QStatus status)
         CASE(ER_INVALID_GUID);
         CASE(ER_THREADPOOL_EXHAUSTED);
         CASE(ER_THREADPOOL_STOPPING);
+        CASE(ER_INVALID_STREAM);
+        CASE(ER_TIMER_FULL);
         CASE(ER_NONE);
         CASE(ER_BUS_ERRORS);
         CASE(ER_BUS_READ_ERROR);
@@ -288,6 +290,25 @@ const char* QCC_StatusText(QStatus status)
         CASE(ER_BUS_NO_SUCH_ANNOTATION);
         CASE(ER_BUS_ANNOTATION_ALREADY_EXISTS);
         CASE(ER_SOCK_CLOSING);
+        CASE(ER_NO_SUCH_DEVICE);
+        CASE(ER_P2P);
+        CASE(ER_P2P_TIMEOUT);
+        CASE(ER_P2P_NOT_CONNECTED);
+        CASE(ER_BAD_TRANSPORT_MASK);
+        CASE(ER_PROXIMITY_CONNECTION_ESTABLISH_FAIL);
+        CASE(ER_PROXIMITY_NO_PEERS_FOUND);
+        CASE(ER_BUS_OBJECT_NOT_REGISTERED);
+        CASE(ER_P2P_DISABLED);
+        CASE(ER_P2P_BUSY);
+        CASE(ER_BUS_INCOMPATIBLE_DAEMON);
+        CASE(ER_P2P_NO_GO);
+        CASE(ER_P2P_NO_STA);
+        CASE(ER_P2P_FORBIDDEN);
+        CASE(ER_ALLJOYN_ONAPPSUSPEND_REPLY_FAILED);
+        CASE(ER_ALLJOYN_ONAPPSUSPEND_REPLY_UNSUPPORTED);
+        CASE(ER_ALLJOYN_ONAPPRESUME_REPLY_FAILED);
+        CASE(ER_ALLJOYN_ONAPPRESUME_REPLY_UNSUPPORTED);
+        CASE(ER_BUS_NO_SUCH_MESSAGE);
     default:
         return "<unknown>";
     }

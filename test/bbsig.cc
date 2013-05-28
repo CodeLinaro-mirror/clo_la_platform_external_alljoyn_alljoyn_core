@@ -38,7 +38,7 @@
 #include <alljoyn/AllJoynStd.h>
 #include <alljoyn/version.h>
 
-#include <Status.h>
+#include <alljoyn/Status.h>
 
 #ifdef _WIN32
 #include <process.h>
@@ -70,6 +70,8 @@ static BusAttachment* g_msgBus = NULL;
 static String g_wellKnownName = ::org::alljoyn::alljoyn_test::DefaultWellKnownName;
 static String g_advertiseName = ::org::alljoyn::alljoyn_test::DefaultAdvertiseName;
 static Event g_discoverEvent;
+
+static TransportMask g_doWFD = 0;
 
 static bool compress = false;
 static bool encryption = false;
@@ -149,7 +151,7 @@ class LocalTestObject : public BusObject {
 
     LocalTestObject(BusAttachment& bus, const char* path, unsigned long signalDelay, unsigned long disconnectDelay,
                     unsigned long reportInterval, unsigned long maxSignals) :
-        BusObject(bus, path),
+        BusObject(path),
         signalDelay(signalDelay),
         disconnectDelay(disconnectDelay),
         reportInterval(reportInterval),
@@ -227,7 +229,8 @@ class LocalTestObject : public BusObject {
 
     void RegisterSignalHandler()
     {
-        QStatus status = bus.AddMatch("type='signal',interface='org.alljoyn.alljoyn_test',member='my_signal'");
+        assert(bus);
+        QStatus status = bus->AddMatch("type='signal',interface='org.alljoyn.alljoyn_test',member='my_signal'");
         if (status != ER_OK) {
             QCC_LogError(status, ("Failed to register Match rule for 'org.alljoyn.alljoyn_test.my_signal'"));
         }
@@ -236,11 +239,12 @@ class LocalTestObject : public BusObject {
 
     void ObjectRegistered(void)
     {
+        assert(bus);
         BusObject::ObjectRegistered();
 
         /* Request a well-known name */
         /* Note that you cannot make a blocking method call here */
-        const ProxyBusObject& dbusObj = bus.GetDBusProxyObj();
+        const ProxyBusObject& dbusObj = bus->GetDBusProxyObj();
         MsgArg args[2];
         args[0].Set("s", g_advertiseName.c_str());
         args[1].Set("u", DBUS_NAME_FLAG_REPLACE_EXISTING | DBUS_NAME_FLAG_DO_NOT_QUEUE);
@@ -257,6 +261,7 @@ class LocalTestObject : public BusObject {
 
     void NameAcquiredCB(Message& msg, void* context)
     {
+        assert(bus);
         /* Check name acquired result */
         size_t numArgs;
         const MsgArg* args;
@@ -264,10 +269,10 @@ class LocalTestObject : public BusObject {
 
         if (args[0].v_uint32 == DBUS_REQUEST_NAME_REPLY_PRIMARY_OWNER) {
             /* Begin Advertising the well known name to remote busses */
-            const ProxyBusObject& alljoynObj = bus.GetAllJoynProxyObj();
+            const ProxyBusObject& alljoynObj = bus->GetAllJoynProxyObj();
             MsgArg args[2];
             size_t numArgs = ArraySize(args);
-            MsgArg::Set(args, numArgs, "sq", g_advertiseName.c_str(), TRANSPORT_ANY);
+            MsgArg::Set(args, numArgs, "sq", g_advertiseName.c_str(), TRANSPORT_ANY + g_doWFD);
             QStatus status = alljoynObj.MethodCallAsync(ajn::org::alljoyn::Bus::InterfaceName,
                                                         "AdvertiseName",
                                                         this,
@@ -428,6 +433,7 @@ static void usage(void)
     printf("Usage: bbsig [-n <name> ] [-a <name> ] [-h] [-l] [-s] [-r #] [-i #] [-c #] [-t #] [-x] [-e[k] <mech>]\n\n");
     printf("Options:\n");
     printf("   -h              = Print this help message\n");
+    printf("   -?              = Print this help message\n");
     printf("   -a <name>       = Well-known name to advertise\n");
     printf("   -n <name>       = Well-known name to find\n");
     printf("   -s              = Enable stress mode (connect/disconnect w/ server between runs non-stop)\n");
@@ -437,6 +443,7 @@ static void usage(void)
     printf("   -i #            = Signal report interval (number of signals tx/rx per update; default = 1000)\n");
     printf("   -c #            = Max number of signals to send, default = 1000000)\n");
     printf("   -t #            = TTL for the signals\n");
+    printf("   -w              = Advertise over Wi-Fi Direct\n");
     printf("   -x              = Compress headers\n");
     printf("   -e[k] [RSA|SRP] = Encrypt the test interface using specified auth mechanism, -ek means clear keys\n");
     printf("   -d              = discover remote bus with test service\n");
@@ -470,11 +477,13 @@ int main(int argc, char** argv)
 
     /* Parse command line args */
     for (int i = 1; i < argc; ++i) {
-        if (0 == strcmp("-h", argv[i])) {
+        if (0 == strcmp("-h", argv[i]) || 0 == strcmp("-?", argv[i])) {
             usage();
             exit(0);
         } else if (0 == strcmp("-s", argv[i])) {
             doStress = true;
+        } else if (0 == strcmp("-w", argv[i])) {
+            g_doWFD = TRANSPORT_WFD;
         } else if (0 == strcmp("-n", argv[i])) {
             ++i;
             if (i == argc) {
@@ -593,12 +602,7 @@ int main(int argc, char** argv)
 
         /* Get env vars */
         Environ* env = Environ::GetAppEnviron();
-#ifdef _WIN32
-        qcc::String connectArgs = env->Find("BUS_ADDRESS", "tcp:addr=127.0.0.1,port=9956");
-#else
-        // qcc::String connectArgs = env->Find("BUS_ADDRESS", "unix:path=/var/run/dbus/system_bus_socket");
-        qcc::String connectArgs = env->Find("BUS_ADDRESS", "unix:abstract=alljoyn");
-#endif
+        qcc::String connectArgs = env->Find("BUS_ADDRESS");
 
         /* Start the msg bus */
         status = g_msgBus->Start();
@@ -624,7 +628,11 @@ int main(int argc, char** argv)
         g_msgBus->RegisterBusObject(*testObj);
 
         /* Connect to the bus */
-        status = g_msgBus->Connect(connectArgs.c_str());
+        if (connectArgs.empty()) {
+            status = g_msgBus->Connect();
+        } else {
+            status = g_msgBus->Connect(connectArgs.c_str());
+        }
         if (ER_OK != status) {
             QCC_LogError(status, ("Connect to \"%s\" failed", connectArgs.c_str()));
             break;
@@ -740,8 +748,7 @@ int main(int argc, char** argv)
 
 
     if (g_msgBus) {
-        BusAttachment* deleteMe = g_msgBus;
-        delete deleteMe;
+        delete g_msgBus;
         g_msgBus = NULL;
     }
 

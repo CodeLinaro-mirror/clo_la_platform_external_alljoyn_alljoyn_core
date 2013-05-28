@@ -5,7 +5,7 @@
  */
 
 /******************************************************************************
- * Copyright 2010-2012, Qualcomm Innovation Center, Inc.
+ * Copyright 2010-2013, Qualcomm Innovation Center, Inc.
  * 
  *    Licensed under the Apache License, Version 2.0 (the "License");
  *    you may not use this file except in compliance with the License.
@@ -22,14 +22,14 @@
 
 #include "alljoyn/version.h"
 
-static const char product[] = "Alljoyn Library";
+static const char product[] = "AllJoyn Library";
 static const unsigned int architecture = 3;
-static const unsigned int apiLevel = 0;
-static const unsigned int release = 2;
+static const unsigned int apiLevel = 3;
+static const unsigned int release = 0;
 
 
-static const char version[] = "v3.0.2";
-static const char build[] = "Alljoyn Library v3.0.2 (Built Tue Oct 30 02:10:24 UTC 2012 on sea-ajnu1010-a by seabuild)";
+static const char version[] = "v3.3.0";
+static const char build[] = "AllJoyn Library v3.3.0 (Built Fri Apr 26 23:21:21 UTC 2013 by seabuild)";
 
 const char * ajn::GetVersion()
 {

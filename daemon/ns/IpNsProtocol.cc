@@ -1058,7 +1058,7 @@ size_t IsAt::Deserialize(uint8_t const* buffer, uint32_t bufsize)
 }
 
 WhoHas::WhoHas()
-    : m_version(0), m_flagT(false), m_flagU(false), m_flagS(false), m_flagF(false)
+    : m_version(0), m_transportMask(TRANSPORT_NONE), m_flagT(false), m_flagU(false), m_flagS(false), m_flagF(false)
 {
 }
 
@@ -1237,6 +1237,12 @@ size_t WhoHas::Deserialize(uint8_t const* buffer, uint32_t bufsize)
     }
 
     //
+    // Due to an oversight, the transport mask was not actually serialized,
+    // so we initialize it to 0, which means no transport.
+    //
+    m_transportMask = TRANSPORT_NONE;
+
+    //
     // The only difference between the version zero and version one protocols
     // is that the flags are deprecated in version one.  In the case of
     // deserializing a version one object, we just don't set the old flags.
@@ -1310,7 +1316,7 @@ size_t WhoHas::Deserialize(uint8_t const* buffer, uint32_t bufsize)
 }
 
 Header::Header()
-    : m_version(0), m_timer(0), m_retries(0), m_tick(0)
+    : m_version(0), m_timer(0), m_destination("0.0.0.0", 0), m_destinationSet(false), m_retries(0), m_tick(0)
 {
 }
 

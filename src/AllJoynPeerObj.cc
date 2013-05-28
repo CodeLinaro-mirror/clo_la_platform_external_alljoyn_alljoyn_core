@@ -22,6 +22,8 @@
 
 #include <qcc/platform.h>
 
+#include <assert.h>
+
 #include <qcc/Debug.h>
 #include <qcc/String.h>
 #include <qcc/Crypto.h>
@@ -52,7 +54,33 @@ using namespace qcc;
 
 namespace ajn {
 
-static const uint32_t PEER_AUTH_VERSION = 0x00010000;
+/*
+ * Version number of the key generation algorithm.
+ */
+static const uint32_t MIN_KEYGEN_VERSION = 0x00;
+static const uint32_t MAX_KEYGEN_VERSION = 0x01;
+
+/*
+ * The base authentication version number
+ */
+static const uint32_t MIN_AUTH_VERSION = 0x0001;
+static const uint32_t MAX_AUTH_VERSION = 0x0001;
+
+static const uint32_t PREFERRED_AUTH_VERSION = (MAX_AUTH_VERSION << 16) | MIN_KEYGEN_VERSION;
+
+static bool IsCompatibleVersion(uint32_t version)
+{
+    uint16_t authV = version >> 16;
+    uint8_t keyV = version & 0xFF;
+
+    if ((authV < MIN_AUTH_VERSION) || (authV > MAX_AUTH_VERSION)) {
+        return false;
+    }
+    if ((keyV < MIN_KEYGEN_VERSION) || (keyV > MAX_KEYGEN_VERSION)) {
+        return false;
+    }
+    return (version & 0xFF00) == 0;
+}
 
 static void SetRights(PeerState& peerState, bool mutual, bool challenger)
 {
@@ -129,15 +157,17 @@ AllJoynPeerObj::AllJoynPeerObj(BusAttachment& bus) :
 
 QStatus AllJoynPeerObj::Start()
 {
-    bus.RegisterBusListener(*this);
+    assert(bus);
+    bus->RegisterBusListener(*this);
     dispatcher.Start();
     return ER_OK;
 }
 
 QStatus AllJoynPeerObj::Stop()
 {
+    assert(bus);
     dispatcher.Stop();
-    bus.UnregisterBusListener(*this);
+    bus->UnregisterBusListener(*this);
     return ER_OK;
 }
 
@@ -162,7 +192,8 @@ AllJoynPeerObj::~AllJoynPeerObj()
 
 QStatus AllJoynPeerObj::Init()
 {
-    QStatus status = bus.RegisterBusObject(*this);
+    assert(bus);
+    QStatus status = bus->RegisterBusObject(*this);
     QCC_DbgHLPrintf(("AllJoynPeerObj::Init %s", QCC_StatusText(status)));
     return status;
 }
@@ -189,12 +220,13 @@ void AllJoynPeerObj::GetExpansion(const InterfaceDescription::Member* member, Me
     }
 }
 
-QStatus AllJoynPeerObj::RequestHeaderExpansion(Message& msg, RemoteEndpoint* sender)
+QStatus AllJoynPeerObj::RequestHeaderExpansion(Message& msg, RemoteEndpoint& sender)
 {
     bool expansionPending = false;
     uint32_t token = msg->GetCompressionToken();
 
-    assert(sender == bus.GetInternal().GetRouter().FindEndpoint(msg->GetRcvEndpointName()));
+    assert(bus);
+    //assert(sender == bus.GetInternal().GetRouter().FindEndpoint(msg->GetRcvEndpointName()));
 
     lock.Lock(MUTEX_CONTEXT);
     /*
@@ -247,17 +279,19 @@ bool AllJoynPeerObj::RemoveCompressedMessage(Message& msg, uint32_t token)
 
 void AllJoynPeerObj::ExpandHeader(Message& msg, const qcc::String& receivedFrom)
 {
+    assert(bus);
     QStatus status = ER_OK;
     uint32_t token = msg->GetCompressionToken();
-    const HeaderFields* expFields = bus.GetInternal().GetCompressionRules()->GetExpansion(token);
+
+    const HeaderFields* expFields = bus->GetInternal().GetCompressionRules()->GetExpansion(token);
     if (!expFields) {
-        Message replyMsg(bus);
+        Message replyMsg(*bus);
         MsgArg arg("u", token);
         /*
          * The endpoint the message was received on knows the expansion rule for the token we just received.
          */
-        ProxyBusObject remotePeerObj(bus, receivedFrom.c_str(), org::alljoyn::Bus::Peer::ObjectPath, 0);
-        const InterfaceDescription* ifc = bus.GetInterface(org::alljoyn::Bus::Peer::HeaderCompression::InterfaceName);
+        ProxyBusObject remotePeerObj(*bus, receivedFrom.c_str(), org::alljoyn::Bus::Peer::ObjectPath, 0);
+        const InterfaceDescription* ifc = bus->GetInterface(org::alljoyn::Bus::Peer::HeaderCompression::InterfaceName);
         if (ifc == NULL) {
             status = ER_BUS_NO_SUCH_INTERFACE;
         }
@@ -268,7 +302,7 @@ void AllJoynPeerObj::ExpandHeader(Message& msg, const qcc::String& receivedFrom)
         if (status == ER_OK) {
             status = replyMsg->AddExpansionRule(token, replyMsg->GetArg(0));
             if (status == ER_OK) {
-                expFields = bus.GetInternal().GetCompressionRules()->GetExpansion(token);
+                expFields = bus->GetInternal().GetCompressionRules()->GetExpansion(token);
                 if (!expFields) {
                     status = ER_BUS_HDR_EXPANSION_INVALID;
                 }
@@ -290,9 +324,9 @@ void AllJoynPeerObj::ExpandHeader(Message& msg, const qcc::String& receivedFrom)
      * front message from the list.
      */
     while (RemoveCompressedMessage(msg, token)) {
-        Router& router = bus.GetInternal().GetRouter();
-        BusEndpoint* sender = router.FindEndpoint(msg->GetRcvEndpointName());
-        if (sender) {
+        Router& router = bus->GetInternal().GetRouter();
+        BusEndpoint sender = router.FindEndpoint(msg->GetRcvEndpointName());
+        if (sender->IsValid()) {
             /*
              * Expand the compressed fields. Don't overwrite headers we received.
              */
@@ -313,7 +347,7 @@ void AllJoynPeerObj::ExpandHeader(Message& msg, const qcc::String& receivedFrom)
             /*
              * we have succesfully expanded the message so now it can be routed.
              */
-            router.PushMessage(msg, *sender);
+            router.PushMessage(msg, sender);
         }
     }
 }
@@ -338,18 +372,30 @@ QStatus AllJoynPeerObj::Get(const char* ifcName, const char* propName, MsgArg& v
 
 void AllJoynPeerObj::ExchangeGroupKeys(const InterfaceDescription::Member* member, Message& msg)
 {
+    assert(bus);
+
     QStatus status;
-    PeerStateTable* peerStateTable = bus.GetInternal().GetPeerStateTable();
-    KeyBlob key;
+    PeerStateTable* peerStateTable = bus->GetInternal().GetPeerStateTable();
 
     /*
      * We expect to know the peer that is making this method call
      */
     if (peerStateTable->IsKnownPeer(msg->GetSender())) {
-        StringSource src(msg->GetArg(0)->v_scalarArray.v_byte, msg->GetArg(0)->v_scalarArray.numElements);
-        status = key.Load(src);
+        PeerState peerState = peerStateTable->GetPeerState(msg->GetSender());
+        uint8_t keyGenVersion = peerState->GetAuthVersion() & 0xFF;
+        QCC_DbgHLPrintf(("ExchangeGroupKeys using key gen version %d", keyGenVersion));
+        /*
+         * KeyGen version 0 exchanges key blobs, version 1 just exchanges the key
+         */
+        KeyBlob key;
+        if (keyGenVersion == 0) {
+            StringSource src(msg->GetArg(0)->v_scalarArray.v_byte, msg->GetArg(0)->v_scalarArray.numElements);
+            status = key.Load(src);
+        } else {
+            assert(keyGenVersion == 1);
+            status = key.Set(msg->GetArg(0)->v_scalarArray.v_byte, msg->GetArg(0)->v_scalarArray.numElements, KeyBlob::AES);
+        }
         if (status == ER_OK) {
-            PeerState peerState = peerStateTable->GetPeerState(msg->GetSender());
             /*
              * Tag the group key with the auth mechanism used by ExchangeGroupKeys. Group keys
              * are inherently directional - only initiator encrypts with the group key. We set
@@ -362,8 +408,13 @@ void AllJoynPeerObj::ExchangeGroupKeys(const InterfaceDescription::Member* membe
              */
             peerStateTable->GetGroupKey(key);
             StringSink snk;
-            key.Store(snk);
-            MsgArg replyArg("ay", snk.GetString().size(), snk.GetString().data());
+            MsgArg replyArg;
+            if (keyGenVersion == 0) {
+                key.Store(snk);
+                replyArg.Set("ay", snk.GetString().size(), snk.GetString().data());
+            } else {
+                replyArg.Set("ay", key.GetSize(), key.GetData());
+            }
             MethodReply(msg, &replyArg, 1);
         }
     } else {
@@ -376,26 +427,33 @@ void AllJoynPeerObj::ExchangeGroupKeys(const InterfaceDescription::Member* membe
 
 void AllJoynPeerObj::ExchangeGuids(const InterfaceDescription::Member* member, Message& msg)
 {
+    assert(bus);
     qcc::GUID128 remotePeerGuid(msg->GetArg(0)->v_string.str);
-    uint32_t version = msg->GetArg(1)->v_uint32;
-    qcc::String localGuidStr = bus.GetInternal().GetKeyStore().GetGuid();
+    uint32_t authVersion = msg->GetArg(1)->v_uint32;
+    qcc::String localGuidStr = bus->GetInternal().GetKeyStore().GetGuid();
     if (!localGuidStr.empty()) {
-        PeerState peerState = bus.GetInternal().GetPeerStateTable()->GetPeerState(msg->GetSender());
-
+        PeerState peerState = bus->GetInternal().GetPeerStateTable()->GetPeerState(msg->GetSender());
+        /*
+         * If don't support the proposed version reply with our preferred version
+         */
+        if (!IsCompatibleVersion(authVersion)) {
+            authVersion = PREFERRED_AUTH_VERSION;
+        }
         QCC_DbgHLPrintf(("ExchangeGuids Local %s", localGuidStr.c_str()));
         QCC_DbgHLPrintf(("ExchangeGuids Remote %s", remotePeerGuid.ToString().c_str()));
+        QCC_DbgHLPrintf(("ExchangeGuids AuthVersion %d", authVersion));
+        /*
+         * If we proposed a different version we simply assume it is acceptable. The remote peer
+         * will try a different version or give up if it doesn't like our suggestion.
+         */
+        peerState->SetGuidAndAuthVersion(remotePeerGuid, authVersion);
         /*
          * Associate the remote peer GUID with the sender peer state.
          */
-        peerState->SetGuid(remotePeerGuid);
-        if (version == PEER_AUTH_VERSION) {
-            MsgArg replyArgs[2];
-            replyArgs[0].Set("s", localGuidStr.c_str());
-            replyArgs[1].Set("u", PEER_AUTH_VERSION);
-            MethodReply(msg, replyArgs, ArraySize(replyArgs));
-        } else {
-            MethodReply(msg, ER_BUS_PEER_AUTH_VERSION_MISMATCH);
-        }
+        MsgArg replyArgs[2];
+        replyArgs[0].Set("s", localGuidStr.c_str());
+        replyArgs[1].Set("u", authVersion);
+        MethodReply(msg, replyArgs, ArraySize(replyArgs));
     } else {
         MethodReply(msg, ER_BUS_NO_PEER_GUID);
     }
@@ -414,10 +472,11 @@ void AllJoynPeerObj::ExchangeGuids(const InterfaceDescription::Member* member, M
 
 QStatus AllJoynPeerObj::KeyGen(PeerState& peerState, String seed, qcc::String& verifier, KeyBlob::Role role)
 {
+    assert(bus);
     QStatus status;
-    KeyStore& keyStore = bus.GetInternal().GetKeyStore();
-    static const char* label = "session key";
+    KeyStore& keyStore = bus->GetInternal().GetKeyStore();
     KeyBlob masterSecret;
+    uint8_t keyGenVersion = peerState->GetAuthVersion() & 0xFF;
 
     status = keyStore.GetKey(peerState->GetGuid(), masterSecret, peerState->authorizations);
     if ((status == ER_OK) && masterSecret.HasExpired()) {
@@ -426,26 +485,38 @@ QStatus AllJoynPeerObj::KeyGen(PeerState& peerState, String seed, qcc::String& v
     if (status == ER_OK) {
         size_t keylen = Crypto_AES::AES128_SIZE + VERIFIER_LEN;
         uint8_t* keymatter = new uint8_t[keylen];
-        /*
-         * Session key is generated using the procedure described in RFC 5246
-         */
-        Crypto_PseudorandomFunction(masterSecret, label, seed, keymatter, keylen);
-        KeyBlob sessionKey(keymatter, Crypto_AES::AES128_SIZE, KeyBlob::AES);
-        /*
-         * Tag the session key with auth mechanism tag from the master secret
-         */
-        sessionKey.SetTag(masterSecret.GetTag(), role);
-        sessionKey.SetExpiration(SESSION_KEY_EXPIRATION);
-        /*
-         * Store session key in the peer state.
-         */
-        peerState->SetKey(sessionKey, PEER_SESSION_KEY);
-        /*
-         * Return verifier string
-         */
-        verifier = BytesToHexString(keymatter + Crypto_AES::AES128_SIZE, VERIFIER_LEN);
+
+        QCC_DbgHLPrintf(("KeyGen using key gen version %d", keyGenVersion));
+        if (keyGenVersion == 0) {
+            /*
+             * Session key is generated using the procedure described in RFC 5246
+             */
+            status = Crypto_PseudorandomFunction(masterSecret, "session key", seed, keymatter, keylen);
+        } else {
+            assert(keyGenVersion == 1);
+            /*
+             * Session key is generated using AES-CCM key gen procedure
+             */
+            status = Crypto_PseudorandomFunctionCCM(masterSecret, "session key", seed, keymatter, keylen);
+        }
+        if (status == ER_OK) {
+            KeyBlob sessionKey(keymatter, Crypto_AES::AES128_SIZE, KeyBlob::AES);
+            /*
+             * Tag the session key with auth mechanism tag from the master secret
+             */
+            sessionKey.SetTag(masterSecret.GetTag(), role);
+            sessionKey.SetExpiration(SESSION_KEY_EXPIRATION);
+            /*
+             * Store session key in the peer state.
+             */
+            peerState->SetKey(sessionKey, PEER_SESSION_KEY);
+            /*
+             * Return verifier string
+             */
+            verifier = BytesToHexString(keymatter + Crypto_AES::AES128_SIZE, VERIFIER_LEN);
+            QCC_DbgHLPrintf(("KeyGen verifier %s", verifier.c_str()));
+        }
         delete [] keymatter;
-        QCC_DbgHLPrintf(("KeyGen verifier %s", verifier.c_str()));
     }
     /*
      * Store any changes to the key store.
@@ -456,14 +527,15 @@ QStatus AllJoynPeerObj::KeyGen(PeerState& peerState, String seed, qcc::String& v
 
 void AllJoynPeerObj::GenSessionKey(const InterfaceDescription::Member* member, Message& msg)
 {
+    assert(bus);
     QStatus status;
-    PeerState peerState = bus.GetInternal().GetPeerStateTable()->GetPeerState(msg->GetSender());
+    PeerState peerState = bus->GetInternal().GetPeerStateTable()->GetPeerState(msg->GetSender());
     qcc::GUID128 remotePeerGuid(msg->GetArg(0)->v_string.str);
     qcc::GUID128 localPeerGuid(msg->GetArg(1)->v_string.str);
     /*
      * Check that target GUID is our GUID.
      */
-    if (bus.GetInternal().GetKeyStore().GetGuid() != localPeerGuid.ToString()) {
+    if (bus->GetInternal().GetKeyStore().GetGuid() != localPeerGuid.ToString()) {
         MethodReply(msg, ER_BUS_NO_PEER_GUID);
     } else {
         qcc::String nonce = RandHexString(NONCE_LEN);
@@ -482,6 +554,7 @@ void AllJoynPeerObj::GenSessionKey(const InterfaceDescription::Member* member, M
 
 void AllJoynPeerObj::AuthAdvance(Message& msg)
 {
+    assert(bus);
     QStatus status = ER_OK;
     ajn::SASLEngine* sasl = NULL;
     ajn::SASLEngine::AuthState authState;
@@ -501,8 +574,8 @@ void AllJoynPeerObj::AuthAdvance(Message& msg)
     lock.Unlock(MUTEX_CONTEXT);
 
     if (!sasl) {
-        sasl = new SASLEngine(bus, ajn::AuthMechanism::CHALLENGER, peerAuthMechanisms.c_str(), sender.c_str(), peerAuthListener);
-        qcc::String localGuidStr = bus.GetInternal().GetKeyStore().GetGuid();
+        sasl = new SASLEngine(*bus, ajn::AuthMechanism::CHALLENGER, peerAuthMechanisms.c_str(), sender.c_str(), peerAuthListener);
+        qcc::String localGuidStr = bus->GetInternal().GetKeyStore().GetGuid();
         if (!localGuidStr.empty()) {
             sasl->SetLocalId(localGuidStr);
         } else {
@@ -519,10 +592,10 @@ void AllJoynPeerObj::AuthAdvance(Message& msg)
      * If auth conversation was sucessful store the master secret in the key store.
      */
     if ((status == ER_OK) && (authState == SASLEngine::ALLJOYN_AUTH_SUCCESS)) {
-        PeerState peerState = bus.GetInternal().GetPeerStateTable()->GetPeerState(sender);
+        PeerState peerState = bus->GetInternal().GetPeerStateTable()->GetPeerState(sender);
         SetRights(peerState, sasl->AuthenticationIsMutual(), true /*challenger*/);
         KeyBlob masterSecret;
-        KeyStore& keyStore = bus.GetInternal().GetKeyStore();
+        KeyStore& keyStore = bus->GetInternal().GetKeyStore();
         status = sasl->GetMasterSecret(masterSecret);
         mech = sasl->GetMechanism();
         if (status == ER_OK) {
@@ -586,12 +659,13 @@ void AllJoynPeerObj::AuthChallenge(const ajn::InterfaceDescription::Member* memb
 
 void AllJoynPeerObj::ForceAuthentication(const qcc::String& busName)
 {
-    PeerStateTable* peerStateTable = bus.GetInternal().GetPeerStateTable();
+    assert(bus);
+    PeerStateTable* peerStateTable = bus->GetInternal().GetPeerStateTable();
     if (peerStateTable->IsKnownPeer(busName)) {
         lock.Lock(MUTEX_CONTEXT);
         PeerState peerState = peerStateTable->GetPeerState(busName);
         peerState->ClearKeys();
-        bus.ClearKeys(peerState->GetGuid().ToString());
+        bus->ClearKeys(peerState->GetGuid().ToString());
         lock.Unlock(MUTEX_CONTEXT);
     }
 }
@@ -604,12 +678,13 @@ void AllJoynPeerObj::ForceAuthentication(const qcc::String& busName)
 
 QStatus AllJoynPeerObj::AuthenticatePeer(AllJoynMessageType msgType, const qcc::String& busName, bool wait)
 {
+    assert(bus);
     QStatus status;
     ajn::SASLEngine::AuthState authState;
-    PeerStateTable* peerStateTable = bus.GetInternal().GetPeerStateTable();
+    PeerStateTable* peerStateTable = bus->GetInternal().GetPeerStateTable();
     PeerState peerState = peerStateTable->GetPeerState(busName);
     qcc::String mech;
-    const InterfaceDescription* ifc = bus.GetInterface(org::alljoyn::Bus::Peer::Authentication::InterfaceName);
+    const InterfaceDescription* ifc = bus->GetInterface(org::alljoyn::Bus::Peer::Authentication::InterfaceName);
     if (ifc == NULL) {
         return ER_BUS_NO_SUCH_INTERFACE;
     }
@@ -644,7 +719,7 @@ QStatus AllJoynPeerObj::AuthenticatePeer(AllJoynMessageType msgType, const qcc::
         lock.Unlock(MUTEX_CONTEXT);
     }
 
-    ProxyBusObject remotePeerObj(bus, busName.c_str(), org::alljoyn::Bus::Peer::ObjectPath, 0);
+    ProxyBusObject remotePeerObj(*bus, busName.c_str(), org::alljoyn::Bus::Peer::ObjectPath, 0);
     remotePeerObj.AddInterface(*ifc);
 
     /*
@@ -652,11 +727,11 @@ QStatus AllJoynPeerObj::AuthenticatePeer(AllJoynMessageType msgType, const qcc::
      * unique bus name from which we can determine if we have already have a session key, a
      * master secret or if we have to start an authentication conversation.
      */
-    qcc::String localGuidStr = bus.GetInternal().GetKeyStore().GetGuid();
+    qcc::String localGuidStr = bus->GetInternal().GetKeyStore().GetGuid();
     MsgArg args[2];
     args[0].Set("s", localGuidStr.c_str());
-    args[1].Set("u", PEER_AUTH_VERSION);
-    Message replyMsg(bus);
+    args[1].Set("u", PREFERRED_AUTH_VERSION);
+    Message replyMsg(*bus);
     status = remotePeerObj.MethodCall(*(ifc->GetMember("ExchangeGuids")), args, ArraySize(args), replyMsg, DEFAULT_TIMEOUT);
     if (status != ER_OK) {
         /*
@@ -678,23 +753,25 @@ QStatus AllJoynPeerObj::AuthenticatePeer(AllJoynMessageType msgType, const qcc::
      * Extract the remote guid from the message
      */
     qcc::GUID128 remotePeerGuid(replyMsg->GetArg(0)->v_string.str);
-    uint32_t version = replyMsg->GetArg(1)->v_uint32;
+    uint32_t authVersion = replyMsg->GetArg(1)->v_uint32;
     qcc::String remoteGuidStr = remotePeerGuid.ToString();
-
-    if (version != PEER_AUTH_VERSION) {
+    /*
+     * Check that we can support the version the remote peer proposed.
+     */
+    if (!IsCompatibleVersion(authVersion)) {
         status = ER_BUS_PEER_AUTH_VERSION_MISMATCH;
-        QCC_LogError(status, ("ExchangeGuids expected %u got %u", PEER_AUTH_VERSION, version));
+        QCC_LogError(status, ("ExchangeGuids incompatible authentication version %u", authVersion));
         return status;
     }
-
     QCC_DbgHLPrintf(("ExchangeGuids Local %s", localGuidStr.c_str()));
     QCC_DbgHLPrintf(("ExchangeGuids Remote %s", remoteGuidStr.c_str()));
+    QCC_DbgHLPrintf(("ExchangeGuids AuthVersion %d", authVersion));
     /*
      * Now we have the unique bus name in the reply try again to find out if we have a session key
      * for this peer.
      */
     peerState = peerStateTable->GetPeerState(sender, busName);
-    peerState->SetGuid(remotePeerGuid);
+    peerState->SetGuidAndAuthVersion(remotePeerGuid, authVersion);
     /*
      * We can now return if the peer is authenticated.
      */
@@ -720,7 +797,7 @@ QStatus AllJoynPeerObj::AuthenticatePeer(AllJoynMessageType msgType, const qcc::
      * local peer we obviously don't need to authenticate but we must initialize a peer state object
      * with a session key and group key.
      */
-    if (bus.GetUniqueName() == sender) {
+    if (bus->GetUniqueName() == sender) {
         assert(remoteGuidStr == localGuidStr);
         QCC_DbgHLPrintf(("Securing local peer to itself"));
         KeyBlob key;
@@ -757,7 +834,7 @@ QStatus AllJoynPeerObj::AuthenticatePeer(AllJoynMessageType msgType, const qcc::
     peerState->SetAuthEvent(&authEvent);
     lock.Unlock(MUTEX_CONTEXT);
 
-    KeyStore& keyStore = bus.GetInternal().GetKeyStore();
+    KeyStore& keyStore = bus->GetInternal().GetKeyStore();
     bool firstPass = true;
     do {
         /*
@@ -811,13 +888,13 @@ QStatus AllJoynPeerObj::AuthenticatePeer(AllJoynMessageType msgType, const qcc::
          * Initiaize the SASL engine as responder (i.e. client) this terminology seems backwards but
          * is the terminology used by the DBus specification.
          */
-        SASLEngine sasl(bus, ajn::AuthMechanism::RESPONDER, peerAuthMechanisms, busName.c_str(), peerAuthListener);
+        SASLEngine sasl(*bus, ajn::AuthMechanism::RESPONDER, peerAuthMechanisms, busName.c_str(), peerAuthListener);
         sasl.SetLocalId(localGuidStr);
         qcc::String inStr;
         qcc::String outStr;
         status = sasl.Advance(inStr, outStr, authState);
         while (status == ER_OK) {
-            Message replyMsg(bus);
+            Message replyMsg(*bus);
             MsgArg arg("s", outStr.c_str());
             status = remotePeerObj.MethodCall(*(ifc->GetMember("AuthChallenge")), &arg, 1, replyMsg, AUTH_TIMEOUT);
             if (status == ER_OK) {
@@ -849,16 +926,31 @@ QStatus AllJoynPeerObj::AuthenticatePeer(AllJoynMessageType msgType, const qcc::
      * that we just established.
      */
     if (status == ER_OK) {
-        Message replyMsg(bus);
+        uint8_t keyGenVersion = authVersion & 0xFF;
+        Message replyMsg(*bus);
         KeyBlob key;
-        StringSink snk;
         peerStateTable->GetGroupKey(key);
-        key.Store(snk);
-        MsgArg arg("ay", snk.GetString().size(), snk.GetString().data());
+        StringSink snk;
+        MsgArg arg;
+        /*
+         * KeyGen version 0 exchanges key blobs, version 1 just exchanges the key
+         */
+        QCC_DbgHLPrintf(("ExchangeGroupKeys using key gen version %d", keyGenVersion));
+        if (keyGenVersion == 0) {
+            key.Store(snk);
+            arg.Set("ay", snk.GetString().size(), snk.GetString().data());
+        } else {
+            assert(keyGenVersion == 1);
+            arg.Set("ay", key.GetSize(), key.GetData());
+        }
         status = remotePeerObj.MethodCall(*(ifc->GetMember("ExchangeGroupKeys")), &arg, 1, replyMsg, DEFAULT_TIMEOUT, ALLJOYN_FLAG_ENCRYPTED);
         if (status == ER_OK) {
-            StringSource src(replyMsg->GetArg(0)->v_scalarArray.v_byte, replyMsg->GetArg(0)->v_scalarArray.numElements);
-            status = key.Load(src);
+            if (keyGenVersion == 0) {
+                StringSource src(replyMsg->GetArg(0)->v_scalarArray.v_byte, replyMsg->GetArg(0)->v_scalarArray.numElements);
+                status = key.Load(src);
+            } else {
+                status = key.Set(replyMsg->GetArg(0)->v_scalarArray.v_byte, replyMsg->GetArg(0)->v_scalarArray.numElements, KeyBlob::AES);
+            }
             if (status == ER_OK) {
                 /*
                  * Tag the group key with the auth mechanism used by ExchangeGroupKeys. Group keys
@@ -896,7 +988,8 @@ QStatus AllJoynPeerObj::AuthenticatePeer(AllJoynMessageType msgType, const qcc::
 
 QStatus AllJoynPeerObj::AuthenticatePeerAsync(const qcc::String& busName)
 {
-    Message invalidMsg(bus);
+    assert(bus);
+    Message invalidMsg(*bus);
     return DispatchRequest(invalidMsg, SECURE_CONNECTION, busName);
 }
 
@@ -923,6 +1016,7 @@ void AllJoynPeerObj::AlarmTriggered(const Alarm& alarm, QStatus reason)
 {
     QStatus status;
 
+    assert(bus);
     QCC_DbgHLPrintf(("AllJoynPeerObj::AlarmTriggered"));
     Request* req = static_cast<Request*>(alarm->GetContext());
 
@@ -939,11 +1033,11 @@ void AllJoynPeerObj::AlarmTriggered(const Alarm& alarm, QStatus reason)
          * Pause timeouts so reply handlers don't expire while waiting for authentication to complete
          */
         if (req->msg->GetType() == MESSAGE_METHOD_CALL) {
-            bus.GetInternal().GetLocalEndpoint().PauseReplyHandlerTimeout(req->msg);
+            bus->GetInternal().GetLocalEndpoint()->PauseReplyHandlerTimeout(req->msg);
         }
         status = AuthenticatePeer(req->msg->GetType(), req->msg->GetDestination(), false);
         if (status != ER_WOULDBLOCK) {
-            PeerStateTable* peerStateTable = bus.GetInternal().GetPeerStateTable();
+            PeerStateTable* peerStateTable = bus->GetInternal().GetPeerStateTable();
             /*
              * Check each message that is queued waiting for an authentication to complete
              * to see if this is the authentication the message was waiting for.
@@ -953,20 +1047,22 @@ void AllJoynPeerObj::AlarmTriggered(const Alarm& alarm, QStatus reason)
             while (iter != msgsPendingAuth.end()) {
                 Message msg = *iter;
                 if (peerStateTable->IsAlias(msg->GetDestination(), req->msg->GetDestination())) {
+                    LocalEndpoint lep =  bus->GetInternal().GetLocalEndpoint();
                     if (status != ER_OK) {
                         /*
                          * If the failed message was a method call push an error response.
                          */
                         if (req->msg->GetType() == MESSAGE_METHOD_CALL) {
-                            Message reply(bus);
+                            Message reply(*bus);
                             reply->ErrorMsg(status, req->msg->GetCallSerial());
-                            bus.GetInternal().GetLocalEndpoint().PushMessage(reply);
+                            bus->GetInternal().GetLocalEndpoint()->PushMessage(reply);
                         }
                     } else {
                         if (msg->GetType() == MESSAGE_METHOD_CALL) {
-                            bus.GetInternal().GetLocalEndpoint().ResumeReplyHandlerTimeout(msg);
+                            bus->GetInternal().GetLocalEndpoint()->ResumeReplyHandlerTimeout(msg);
                         }
-                        bus.GetInternal().GetRouter().PushMessage(msg, bus.GetInternal().GetLocalEndpoint());
+                        BusEndpoint busEndpoint = BusEndpoint::cast(bus->GetInternal().GetLocalEndpoint());
+                        bus->GetInternal().GetRouter().PushMessage(msg, busEndpoint);
                     }
                     iter = msgsPendingAuth.erase(iter);
                 } else {
@@ -1006,7 +1102,8 @@ void AllJoynPeerObj::AlarmTriggered(const Alarm& alarm, QStatus reason)
 
 void AllJoynPeerObj::HandleSecurityViolation(Message& msg, QStatus status)
 {
-    PeerStateTable* peerStateTable = bus.GetInternal().GetPeerStateTable();
+    assert(bus);
+    PeerStateTable* peerStateTable = bus->GetInternal().GetPeerStateTable();
 
     QCC_DbgTrace(("HandleSecurityViolation %s %s", QCC_StatusText(status), msg->Description().c_str()));
 
@@ -1039,6 +1136,8 @@ void AllJoynPeerObj::HandleSecurityViolation(Message& msg, QStatus status)
 
 void AllJoynPeerObj::NameOwnerChanged(const char* busName, const char* previousOwner, const char* newOwner)
 {
+    assert(bus);
+
     /*
      * We are only interested in names that no longer have an owner.
      */
@@ -1047,7 +1146,7 @@ void AllJoynPeerObj::NameOwnerChanged(const char* busName, const char* previousO
         /*
          * Clean up peer state.
          */
-        bus.GetInternal().GetPeerStateTable()->DelPeerState(busName);
+        bus->GetInternal().GetPeerStateTable()->DelPeerState(busName);
         /*
          * We are no longer in an authentication conversation with this peer.
          */
@@ -1064,6 +1163,7 @@ void AllJoynPeerObj::AcceptSession(const InterfaceDescription::Member* member, M
     size_t numArgs;
     const MsgArg* args;
 
+    assert(bus);
     msg->GetArgs(numArgs, args);
     SessionPort sessionPort = args[0].v_uint16;
     SessionId sessionId = args[1].v_uint32;
@@ -1075,23 +1175,29 @@ void AllJoynPeerObj::AcceptSession(const InterfaceDescription::Member* member, M
         MsgArg replyArg;
 
         /* Call bus listeners */
-        bool isAccepted = bus.GetInternal().CallAcceptListeners(sessionPort, joiner.c_str(), opts);
+        bool isAccepted = bus->GetInternal().CallAcceptListeners(sessionPort, joiner.c_str(), opts);
 
         /* Reply to AcceptSession */
         replyArg.Set("b", isAccepted);
         status = MethodReply(msg, &replyArg, 1);
 
         if ((status == ER_OK) && isAccepted) {
-            const uint32_t VER_250 = 33882112;
-            BusEndpoint* sender = bus.GetInternal().GetRouter().FindEndpoint(msg->GetRcvEndpointName());
-
-            // if not REMOTE, it must be a bundled daemon, which is the same version
-            if (sender && sender->GetEndpointType() == BusEndpoint::ENDPOINT_TYPE_REMOTE) {
-                RemoteEndpoint* rep = static_cast<RemoteEndpoint*>(sender);
-
-                // remote daemon is older than version 2.5.0; it will *NOT* send the SessionJoined signal
-                if (rep->GetRemoteAllJoynVersion() < VER_250) {
-                    bus.GetInternal().CallJoinedListeners(sessionPort, sessionId, joiner.c_str());
+            BusEndpoint sender = bus->GetInternal().GetRouter().FindEndpoint(msg->GetRcvEndpointName());
+            if (sender->GetEndpointType() == ENDPOINT_TYPE_REMOTE) {
+                RemoteEndpoint rep = RemoteEndpoint::cast(sender);
+                const uint32_t VER_250 = 33882112;
+                uint32_t protoVersion = rep->GetRemoteProtocolVersion();
+                /**
+                 * remote daemon is older than version 2.5.0; it will *NOT* send the SessionJoined signal
+                 *
+                 * Unfortunately, the original form of this code checked the AllJoyn version number rather than the
+                 * protocol version number. Since the AllJoyn version number is only valid at release time,
+                 * the check was later updated to also filter on protocol version numbers. Therefore protocol
+                 * version number works fine except when protocol version is 3 in which case the AllJoyn version
+                 * number must be used.
+                 */
+                if ((protoVersion < 3) || ((protoVersion == 3) && (rep->GetRemoteAllJoynVersion() < VER_250))) {
+                    bus->GetInternal().CallJoinedListeners(sessionPort, sessionId, joiner.c_str());
                 }
             }
         }
@@ -1104,6 +1210,8 @@ void AllJoynPeerObj::AcceptSession(const InterfaceDescription::Member* member, M
 
 void AllJoynPeerObj::SessionJoined(const InterfaceDescription::Member* member, const char* srcPath, Message& msg)
 {
+    assert(bus);
+
     // dispatch to the dispatcher thread
     size_t numArgs;
     const MsgArg* args;
@@ -1113,7 +1221,7 @@ void AllJoynPeerObj::SessionJoined(const InterfaceDescription::Member* member, c
     const SessionPort sessionPort = args[0].v_uint16;
     const SessionId sessionId = args[1].v_uint32;
     const char* joiner = args[2].v_string.str;
-    bus.GetInternal().CallJoinedListeners(sessionPort, sessionId, joiner);
+    bus->GetInternal().CallJoinedListeners(sessionPort, sessionId, joiner);
 }
 
 }

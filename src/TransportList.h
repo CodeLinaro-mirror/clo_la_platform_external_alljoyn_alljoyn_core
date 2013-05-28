@@ -23,6 +23,7 @@
 
 #include <qcc/platform.h>
 #include <qcc/String.h>
+#include <qcc/IODispatch.h>
 
 #include <vector>
 
@@ -44,8 +45,10 @@ class TransportList : public TransportListener {
      *
      * @param bus               The bus associated with this transport list.
      * @param factory           TransportFactoryContainer telling the list how to create its Transports.
+     * @param m_ioDispatch      The IODispatch for this bus.
+     * @param concurrency       The maximum number of concurrent method and signal handlers locally executing.
      */
-    TransportList(BusAttachment& bus, TransportFactoryContainer& factories);
+    TransportList(BusAttachment& bus, TransportFactoryContainer& factories, qcc::IODispatch* m_ioDispatch, uint32_t concurrency);
 
     /** Destructor  */
     virtual ~TransportList();
@@ -72,7 +75,7 @@ class TransportList : public TransportListener {
     /**
      * Get a Transport instance for a specified transport specification.
      * Transport specifications have the form:
-     *   @c \<transportName\>:\<param1\>=\<value1\>,\<param2\>=\<value2\>[;]
+     *   &lt;transportName&gt;:&lt;param1&gt;=&lt;value1&gt;,&lt;param2&gt;=&lt;value2&gt;[;]
      *
      * @param transportSpec  Either a connectSpec or a listenSpec. Must be a string that starts with one
      *                       of the known transport types: @c tcp, @c unix or @c bluetooth or @c ice.
@@ -147,13 +150,6 @@ class TransportList : public TransportListener {
      */
     void BusConnectionLost(const qcc::String& busAddr);
 
-    /**
-     * Get a list of the currently advertised names for all transports
-     *
-     * @param names  A vector containing the advertised names.
-     */
-    void GetAdvertisedNames(std::vector<qcc::String>& names);
-
   private:
 
     /**
@@ -177,6 +173,7 @@ class TransportList : public TransportListener {
     TransportFactoryContainer& m_factories;         /**< container for transport factories */
     bool isStarted;                                 /**< true iff transports are running */
     bool isInitialized;                             /**< true iff transportlist is initialized */
+    qcc::IODispatch* m_ioDispatch;                  /**< pointer to the iodispatch for this bus */
 };
 
 }  /* namespace */

@@ -4,7 +4,7 @@
  */
 
 /******************************************************************************
- * Copyright 2009-2012, Qualcomm Innovation Center, Inc.
+ * Copyright 2009-2013, Qualcomm Innovation Center, Inc.
  *
  *    Licensed under the Apache License, Version 2.0 (the "License");
  *    you may not use this file except in compliance with the License.
@@ -44,6 +44,7 @@
 #include "AuthMechExternal.h"
 #include "AuthMechSRP.h"
 #include "AuthMechRSA.h"
+#include "AuthMechPIN.h"
 #include "AuthMechLogon.h"
 #include "SessionInternal.h"
 #include "Transport.h"
@@ -58,6 +59,10 @@
 #include "XmlHelper.h"
 #include "ClientTransport.h"
 #include "NullTransport.h"
+
+#if defined(QCC_OS_ANDROID)
+#include "android/WFDTransport.h"
+#endif
 
 #define QCC_MODULE "ALLJOYN"
 
@@ -101,19 +106,20 @@ BusAttachment::Internal::Internal(const char* appName,
                                   TransportFactoryContainer& factories,
                                   Router* router,
                                   bool allowRemoteMessages,
-                                  const char* listenAddresses) :
+                                  const char* listenAddresses,
+                                  uint32_t concurrency) :
     application(appName ? appName : "unknown"),
     bus(bus),
     listenersLock(),
     listeners(),
-    transportList(bus, factories),
+    m_ioDispatch("iodisp", 16),
+    transportList(bus, factories, &m_ioDispatch, concurrency),
     keyStore(application),
     authManager(keyStore),
     globalGuid(qcc::GUID128()),
     msgSerial(1),
     router(router ? router : new ClientRouter),
     localEndpoint(transportList.GetLocalTransport()->GetLocalEndpoint()),
-    timer("BusTimer", true),
     allowRemoteMessages(allowRemoteMessages),
     listenAddresses(listenAddresses ? listenAddresses : ""),
     stopLock(),
@@ -136,7 +142,7 @@ BusAttachment::Internal::Internal(const char* appName,
         QCC_LogError(status, ("Cannot create %s interface", org::alljoyn::Bus::InterfaceName));
     }
     /* Register bus client authentication mechanisms */
-    authManager.RegisterMechanism(AuthMechDBusCookieSHA1::Factory, AuthMechDBusCookieSHA1::AuthName());
+    authManager.RegisterMechanism(AuthMechPIN::Factory, AuthMechPIN::AuthName());
     authManager.RegisterMechanism(AuthMechExternal::Factory, AuthMechExternal::AuthName());
     authManager.RegisterMechanism(AuthMechAnonymous::Factory, AuthMechAnonymous::AuthName());
 }
@@ -146,7 +152,6 @@ BusAttachment::Internal::~Internal()
     /*
      * Make sure that all threads that might possibly access this object have been joined.
      */
-    timer.Join();
     transportList.Join();
     delete router;
     router = NULL;
@@ -187,7 +192,7 @@ BusAttachment::BusAttachment(const char* applicationName, bool allowRemoteMessag
     isStarted(false),
     isStopping(false),
     concurrency(concurrency),
-    busInternal(new Internal(applicationName, *this, clientTransportsContainer, NULL, allowRemoteMessages, NULL)),
+    busInternal(new Internal(applicationName, *this, clientTransportsContainer, NULL, allowRemoteMessages, NULL, concurrency)),
     joinObj(this)
 {
     clientTransportsContainer.Init();
@@ -335,13 +340,8 @@ QStatus BusAttachment::Start()
 
     isStarted = true;
 
-    /* Start the timer */
-    status = busInternal->timer.Start();
-
-    if (ER_OK == status) {
-        /* Start the transports */
-        status = busInternal->transportList.Start(busInternal->GetListenAddresses());
-    }
+    /* Start the transports */
+    status = busInternal->transportList.Start(busInternal->GetListenAddresses());
 
     if ((status == ER_OK) && isStopping) {
         status = ER_BUS_STOPPING;
@@ -350,29 +350,63 @@ QStatus BusAttachment::Start()
 
     if (status != ER_OK) {
         QCC_LogError(status, ("BusAttachment::Start failed to start"));
-        busInternal->timer.Stop();
         busInternal->transportList.Stop();
         WaitStopInternal();
     }
     return status;
 }
 
-QStatus BusAttachment::TryConnect(const char* connectSpec, BusEndpoint** newep)
+QStatus BusAttachment::TryConnect(const char* connectSpec)
 {
     QCC_DbgTrace(("BusAttachment::TryConnect to %s", connectSpec));
     QStatus status = ER_OK;
+    BusEndpoint tempEp;
+
     /* Get or create transport for connection */
     Transport* trans = busInternal->transportList.GetTransport(connectSpec);
     if (trans) {
         SessionOpts emptyOpts;
-        status = trans->Connect(connectSpec, emptyOpts, newep);
+        status = trans->Connect(connectSpec, emptyOpts, tempEp);
+
+        /* Make sure the remote side (daemon) is at least as new as the client */
+        if ((status == ER_OK) && ((tempEp->GetEndpointType() == ENDPOINT_TYPE_REMOTE) ||
+                                  (tempEp->GetEndpointType() == ENDPOINT_TYPE_BUS2BUS))) {
+            RemoteEndpoint rem = RemoteEndpoint::cast(tempEp);
+            /*
+             * Reject a daemon whose ALLJOYN_PROTOCOL_VERSION is less than that of this
+             * client. This check is complicated by the requirement to successfully connect to a
+             * standard (non-AllJoyn) DBUs daemon regardless of version.
+             *
+             * If we are connected to an older ALLJOYN daemon, then reject the connection. If it
+             * is a standard DBUS daemon (that doesn't report an alljoyn version) then ignore
+             * the ALLJOYN_PROTOCOL_VERSION check.
+             */
+            if ((rem->GetRemoteAllJoynVersion() != 0) && (rem->GetRemoteProtocolVersion() < ALLJOYN_PROTOCOL_VERSION)) {
+                QCC_DbgPrintf(("Rejecting daemon at %s because its protocol version (%d) is less than ours (%d)", connectSpec, rem->GetRemoteProtocolVersion(), ALLJOYN_PROTOCOL_VERSION));
+                Disconnect(connectSpec);
+                status = ER_BUS_INCOMPATIBLE_DAEMON;
+            }
+        }
     } else {
         status = ER_BUS_TRANSPORT_NOT_AVAILABLE;
+    }
+    if (status == ER_OK) {
+        busInternal->daemonEndpoint = tempEp;
     }
     return status;
 }
 
-QStatus BusAttachment::Connect(const char* connectSpec, BusEndpoint** newep)
+QStatus BusAttachment::Connect()
+{
+#ifdef _WIN32
+    const char* connectArgs = "tcp:addr=127.0.0.1,port=9956";
+#else
+    const char* connectArgs = "unix:abstract=alljoyn";
+#endif
+    return Connect(connectArgs);
+}
+
+QStatus BusAttachment::Connect(const char* connectSpec)
 {
     QStatus status;
     bool isDaemon = busInternal->GetRouter().IsDaemon();
@@ -386,14 +420,14 @@ QStatus BusAttachment::Connect(const char* connectSpec, BusEndpoint** newep)
         status = ER_BUS_ALREADY_CONNECTED;
     } else {
         this->connectSpec = connectSpec;
-        status = TryConnect(connectSpec, newep);
+        status = TryConnect(connectSpec);
         /*
          * Try using the null transport to connect to a bundled daemon if there is one
          */
         if (status != ER_OK && !isDaemon) {
             qcc::String bundledConnectSpec = "null:";
             if (bundledConnectSpec != connectSpec) {
-                status = TryConnect(bundledConnectSpec.c_str(), newep);
+                status = TryConnect(bundledConnectSpec.c_str());
                 if (ER_OK == status) {
                     this->connectSpec = bundledConnectSpec;
                 }
@@ -573,16 +607,20 @@ QStatus BusAttachment::StopInternal(bool blockUntilStopped)
             it = busInternal->listeners.upper_bound(l);
         }
         busInternal->listenersLock.Unlock(MUTEX_CONTEXT);
-        /* Stop the timer thread */
-        status = busInternal->timer.Stop();
-        if (ER_OK != status) {
-            QCC_LogError(status, ("Timer::Stop() failed"));
-        }
+
         /* Stop the transport list */
         status = busInternal->transportList.Stop();
         if (ER_OK != status) {
             QCC_LogError(status, ("TransportList::Stop() failed"));
         }
+
+        /* Stop the threads currently waiting for join to complete */
+        busInternal->joinLock.Lock();
+        map<Thread*, Internal::JoinContext>::iterator jit = busInternal->joinThreads.begin();
+        while (jit != busInternal->joinThreads.end()) {
+            jit++->first->Alert(1);
+        }
+        busInternal->joinLock.Unlock();
 
         if ((status == ER_OK) && blockUntilStopped) {
             WaitStopInternal();
@@ -609,12 +647,20 @@ void BusAttachment::WaitStopInternal()
         IncrementAndFetch(&busInternal->stopCount);
         busInternal->stopLock.Lock(MUTEX_CONTEXT);
 
+        /* Wait for any threads stuck in JoinSession to exit */
+        busInternal->joinLock.Lock();
+        while (!busInternal->joinThreads.empty()) {
+            busInternal->joinLock.Unlock();
+            qcc::Sleep(2);
+            busInternal->joinLock.Lock();
+        }
+        busInternal->joinLock.Unlock();
+
         /*
          * In the case where more than one thread has called WaitStopInternal() the first thread in will
          * clear the isStarted flag.
          */
         if (isStarted) {
-            busInternal->timer.Join();
             busInternal->transportList.Join();
 
             /* Clear peer state */
@@ -704,7 +750,7 @@ const qcc::String BusAttachment::GetUniqueName() const
     if (!IsConnected()) {
         return "";
     }
-    return busInternal->localEndpoint.GetUniqueName();
+    return busInternal->localEndpoint->GetUniqueName();
 }
 
 const qcc::String& BusAttachment::GetGlobalGUIDString() const
@@ -712,19 +758,24 @@ const qcc::String& BusAttachment::GetGlobalGUIDString() const
     return busInternal->GetGlobalGUID().ToString();
 }
 
+const qcc::String& BusAttachment::GetGlobalGUIDShortString() const
+{
+    return busInternal->GetGlobalGUID().ToShortString();
+}
+
 const ProxyBusObject& BusAttachment::GetDBusProxyObj()
 {
-    return busInternal->localEndpoint.GetDBusProxyObj();
+    return busInternal->localEndpoint->GetDBusProxyObj();
 }
 
 const ProxyBusObject& BusAttachment::GetAllJoynProxyObj()
 {
-    return busInternal->localEndpoint.GetAllJoynProxyObj();
+    return busInternal->localEndpoint->GetAllJoynProxyObj();
 }
 
 const ProxyBusObject& BusAttachment::GetAllJoynDebugObj()
 {
-    return busInternal->localEndpoint.GetAllJoynDebugObj();
+    return busInternal->localEndpoint->GetAllJoynDebugObj();
 }
 
 QStatus BusAttachment::RegisterSignalHandler(MessageReceiver* receiver,
@@ -732,7 +783,7 @@ QStatus BusAttachment::RegisterSignalHandler(MessageReceiver* receiver,
                                              const InterfaceDescription::Member* member,
                                              const char* srcPath)
 {
-    return busInternal->localEndpoint.RegisterSignalHandler(receiver, signalHandler, member, srcPath);
+    return busInternal->localEndpoint->RegisterSignalHandler(receiver, signalHandler, member, srcPath);
 }
 
 QStatus BusAttachment::UnregisterSignalHandler(MessageReceiver* receiver,
@@ -740,12 +791,12 @@ QStatus BusAttachment::UnregisterSignalHandler(MessageReceiver* receiver,
                                                const InterfaceDescription::Member* member,
                                                const char* srcPath)
 {
-    return busInternal->localEndpoint.UnregisterSignalHandler(receiver, signalHandler, member, srcPath);
+    return busInternal->localEndpoint->UnregisterSignalHandler(receiver, signalHandler, member, srcPath);
 }
 
 QStatus BusAttachment::UnregisterAllHandlers(MessageReceiver* receiver)
 {
-    return busInternal->localEndpoint.UnregisterAllHandlers(receiver);
+    return busInternal->localEndpoint->UnregisterAllHandlers(receiver);
 }
 
 bool BusAttachment::IsConnected() const {
@@ -753,12 +804,12 @@ bool BusAttachment::IsConnected() const {
 }
 
 QStatus BusAttachment::RegisterBusObject(BusObject& obj) {
-    return busInternal->localEndpoint.RegisterBusObject(obj);
+    return busInternal->localEndpoint->RegisterBusObject(obj);
 }
 
 void BusAttachment::UnregisterBusObject(BusObject& object)
 {
-    busInternal->localEndpoint.UnregisterBusObject(object);
+    busInternal->localEndpoint->UnregisterBusObject(object);
 }
 
 QStatus BusAttachment::EnablePeerSecurity(const char* authMechanisms,
@@ -774,6 +825,7 @@ QStatus BusAttachment::EnablePeerSecurity(const char* authMechanisms,
         if (status == ER_OK) {
             /* Register peer-to-peer authentication mechanisms */
             busInternal->authManager.RegisterMechanism(AuthMechSRP::Factory, AuthMechSRP::AuthName());
+            busInternal->authManager.RegisterMechanism(AuthMechPIN::Factory, AuthMechPIN::AuthName());
             busInternal->authManager.RegisterMechanism(AuthMechRSA::Factory, AuthMechRSA::AuthName());
             busInternal->authManager.RegisterMechanism(AuthMechLogon::Factory, AuthMechLogon::AuthName());
             /* Validate the list of auth mechanisms */
@@ -782,12 +834,13 @@ QStatus BusAttachment::EnablePeerSecurity(const char* authMechanisms,
     } else {
         status = busInternal->keyStore.Reset();
         busInternal->authManager.UnregisterMechanism(AuthMechSRP::AuthName());
+        busInternal->authManager.UnregisterMechanism(AuthMechPIN::AuthName());
         busInternal->authManager.UnregisterMechanism(AuthMechRSA::AuthName());
         busInternal->authManager.UnregisterMechanism(AuthMechLogon::AuthName());
     }
 
     if (status == ER_OK) {
-        AllJoynPeerObj* peerObj = busInternal->localEndpoint.GetPeerObj();
+        AllJoynPeerObj* peerObj = busInternal->localEndpoint->GetPeerObj();
         if (peerObj) {
             peerObj->SetupPeerAuthentication(authMechanisms, authMechanisms ? listener : NULL);
         } else {
@@ -799,7 +852,7 @@ QStatus BusAttachment::EnablePeerSecurity(const char* authMechanisms,
 
 bool BusAttachment::IsPeerSecurityEnabled()
 {
-    AllJoynPeerObj* peerObj = busInternal->localEndpoint.GetPeerObj();
+    AllJoynPeerObj* peerObj = busInternal->localEndpoint->GetPeerObj();
     if (peerObj) {
         return peerObj->AuthenticationEnabled();
     } else {
@@ -993,6 +1046,51 @@ QStatus BusAttachment::FindAdvertisedName(const char* namePrefix)
     return status;
 }
 
+QStatus BusAttachment::FindAdvertisedNameByTransport(const char* namePrefix, TransportMask transports)
+{
+    if (!IsConnected()) {
+        return ER_BUS_NOT_CONNECTED;
+    }
+
+    if (!namePrefix) {
+        return ER_BAD_ARG_1;
+    }
+
+    Message reply(*this);
+    MsgArg args[2];
+    size_t numArgs = ArraySize(args);
+
+    MsgArg::Set(args, numArgs, "sq", namePrefix, transports);
+
+    const ProxyBusObject& alljoynObj = this->GetAllJoynProxyObj();
+    QStatus status = alljoynObj.MethodCall(org::alljoyn::Bus::InterfaceName, "FindAdvertisedNameByTransport", args, numArgs, reply);
+    if (ER_OK == status) {
+        uint32_t disposition;
+        status = reply->GetArgs("u", &disposition);
+        if (ER_OK == status) {
+            switch (disposition) {
+            case ALLJOYN_FINDADVERTISEDNAME_REPLY_SUCCESS:
+                break;
+
+            case ALLJOYN_FINDADVERTISEDNAME_REPLY_ALREADY_DISCOVERING:
+                status = ER_ALLJOYN_FINDADVERTISEDNAME_REPLY_ALREADY_DISCOVERING;
+                break;
+
+            case ALLJOYN_FINDADVERTISEDNAME_REPLY_FAILED:
+                status = ER_ALLJOYN_FINDADVERTISEDNAME_REPLY_FAILED;
+                break;
+
+            default:
+                status = ER_BUS_UNEXPECTED_DISPOSITION;
+                break;
+            }
+        }
+    } else {
+        QCC_LogError(status, ("%s.FindAdvertisedName returned ERROR_MESSAGE (error=%s)", org::alljoyn::Bus::InterfaceName, reply->GetErrorDescription().c_str()));
+    }
+    return status;
+}
+
 QStatus BusAttachment::CancelFindAdvertisedName(const char* namePrefix)
 {
     if (!IsConnected()) {
@@ -1007,6 +1105,43 @@ QStatus BusAttachment::CancelFindAdvertisedName(const char* namePrefix)
 
     const ProxyBusObject& alljoynObj = this->GetAllJoynProxyObj();
     QStatus status = alljoynObj.MethodCall(org::alljoyn::Bus::InterfaceName, "CancelFindAdvertisedName", args, numArgs, reply);
+    if (ER_OK == status) {
+        uint32_t disposition;
+        status = reply->GetArgs("u", &disposition);
+        if (ER_OK == status) {
+            switch (disposition) {
+            case ALLJOYN_CANCELFINDADVERTISEDNAME_REPLY_SUCCESS:
+                break;
+
+            case ALLJOYN_CANCELFINDADVERTISEDNAME_REPLY_FAILED:
+                status = ER_ALLJOYN_CANCELFINDADVERTISEDNAME_REPLY_FAILED;
+                break;
+
+            default:
+                status = ER_BUS_UNEXPECTED_DISPOSITION;
+                break;
+            }
+        }
+    } else {
+        QCC_LogError(status, ("%s.CancelFindAdvertisedName returned ERROR_MESSAGE (error=%s)", org::alljoyn::Bus::InterfaceName, reply->GetErrorDescription().c_str()));
+    }
+    return status;
+}
+
+QStatus BusAttachment::CancelFindAdvertisedNameByTransport(const char* namePrefix, TransportMask transports)
+{
+    if (!IsConnected()) {
+        return ER_BUS_NOT_CONNECTED;
+    }
+
+    Message reply(*this);
+    MsgArg args[2];
+    size_t numArgs = ArraySize(args);
+
+    MsgArg::Set(args, numArgs, "sq", namePrefix, transports);
+
+    const ProxyBusObject& alljoynObj = this->GetAllJoynProxyObj();
+    QStatus status = alljoynObj.MethodCall(org::alljoyn::Bus::InterfaceName, "CancelFindAdvertisedNameByTransport", args, numArgs, reply);
     if (ER_OK == status) {
         uint32_t disposition;
         status = reply->GetArgs("u", &disposition);
@@ -1415,29 +1550,80 @@ QStatus BusAttachment::JoinSession(const char* sessionHost, SessionPort sessionP
         return ER_BUS_BAD_BUS_NAME;
     }
 
-    Message reply(*this);
-    MsgArg args[3];
-    size_t numArgs = 2;
+    assert(busInternal);
+    return busInternal->JoinSession(sessionHost, sessionPort, listener, sessionId, opts);
+}
 
-    MsgArg::Set(args, numArgs, "sq", sessionHost, sessionPort);
-    SetSessionOpts(opts, args[2]);
+QStatus BusAttachment::Internal::JoinSession(const char* sessionHost, SessionPort sessionPort, SessionListener* listener, SessionId& sessionId, SessionOpts& opts)
+{
+    /* Return early if BusAttachment is stopping */
+    joinLock.Lock();
+    if (bus.IsStopping()) {
+        joinLock.Unlock();
+        return ER_BUS_STOPPING;
+    }
 
-    const ProxyBusObject& alljoynObj = this->GetAllJoynProxyObj();
-    QStatus status = alljoynObj.MethodCall(org::alljoyn::Bus::InterfaceName, "JoinSession", args, ArraySize(args), reply);
+    /* Create JointSessionContext */
+    Thread* thisThread = Thread::GetThread();
+    joinThreads.insert(pair<Thread*, JoinContext>(thisThread, JoinContext()));
+    joinLock.Unlock();
 
-    if (ER_OK == status) {
-        status = GetJoinSessionResponse(reply, sessionId, opts);
+    /* Send JoinSessionAsync and block caller until it completes */
+    QStatus status = bus.JoinSessionAsync(sessionHost, sessionPort, listener, opts, this, (void*) thisThread);
+
+    if (status == ER_OK) {
+        /* Wait for join to succeed or fail */
+        status = Event::Wait(Event::neverSet);
+
+        /* Clear alerted state */
+        if (status == ER_ALERTED_THREAD) {
+            thisThread->GetStopEvent().ResetEvent();
+            status = ER_OK;
+        }
+    }
+    /* Fetch context */
+    joinLock.Lock();
+    map<Thread*, JoinContext>::iterator it = joinThreads.find(thisThread);
+    if (it != joinThreads.end()) {
+        if (status == ER_OK) {
+            /* Populate session details */
+            if (thisThread->GetAlertCode() == 0) {
+                status = it->second.status;
+                if (status == ER_OK) {
+                    sessionId = it->second.sessionId;
+                    opts = it->second.opts;
+                }
+            } else {
+                /* Alert came from BusAttachment::Stop */
+                status = ER_BUS_STOPPING;
+            }
+        }
+        /* Remove entry */
+        joinThreads.erase(it);
     } else {
-        sessionId = 0;
-        QCC_LogError(status, ("%s.JoinSession returned ERROR_MESSAGE (error=%s)", org::alljoyn::Bus::InterfaceName, reply->GetErrorDescription().c_str()));
+        /* JoinContext is missing */
+        if (status == ER_OK) {
+            status = ER_FAIL;
+        }
     }
-
-    if (listener && (status == ER_OK)) {
-        busInternal->sessionListenersLock.Lock(MUTEX_CONTEXT);
-        busInternal->sessionListeners[sessionId] = Internal::ProtectedSessionListener(listener);
-        busInternal->sessionListenersLock.Unlock(MUTEX_CONTEXT);
-    }
+    joinLock.Unlock();
     return status;
+}
+
+void BusAttachment::Internal::JoinSessionCB(QStatus status, SessionId sessionId, const SessionOpts& opts, void* context)
+{
+    Thread* thread = reinterpret_cast<Thread*>(context);
+    joinLock.Lock();
+    map<Thread*, JoinContext>::iterator it = joinThreads.find(thread);
+    if (it != joinThreads.end()) {
+        it->second.status = status;
+        if (status == ER_OK) {
+            it->second.sessionId = sessionId;
+            it->second.opts = opts;
+        }
+        it->first->Alert();
+    }
+    joinLock.Unlock();
 }
 
 QStatus BusAttachment::LeaveSession(const SessionId& sessionId)
@@ -1475,12 +1661,22 @@ QStatus BusAttachment::LeaveSession(const SessionId& sessionId)
         QCC_LogError(status, ("%s.LeaveSession returned ERROR_MESSAGE (error=%s)", org::alljoyn::Bus::InterfaceName, reply->GetErrorDescription().c_str()));
     }
 
-    if (status == ER_OK) {
-        busInternal->sessionListenersLock.Lock(MUTEX_CONTEXT);
-        Internal::SessionListenerMap::iterator it = busInternal->sessionListeners.find(sessionId);
-        if (it != busInternal->sessionListeners.end()) {
-            busInternal->sessionListeners.erase(it);
+    /*
+     * Remove sessionListener and wait for callbacks to complete.
+     * Do this regardless of whether LeaveSession succeeds or fails.
+     */
+    busInternal->sessionListenersLock.Lock(MUTEX_CONTEXT);
+    Internal::SessionListenerMap::iterator it = busInternal->sessionListeners.find(sessionId);
+    if (it != busInternal->sessionListeners.end()) {
+        Internal::ProtectedSessionListener l = it->second;
+        busInternal->sessionListeners.erase(it);
+        busInternal->sessionListenersLock.Unlock(MUTEX_CONTEXT);
+
+        /* Wait for any outstanding callback to complete */
+        while (l.GetRefCount() > 1) {
+            qcc::Sleep(4);
         }
+    } else {
         busInternal->sessionListenersLock.Unlock(MUTEX_CONTEXT);
     }
 
@@ -1632,7 +1828,7 @@ void BusAttachment::Internal::NonLocalEndpointDisconnected()
 
 void BusAttachment::EnableConcurrentCallbacks()
 {
-    busInternal->localEndpoint.GetDispatcher().EnableReentrancy();
+    busInternal->localEndpoint->EnableReentrancy();
 }
 
 void BusAttachment::Internal::AllJoynSignalHandler(const InterfaceDescription::Member* member,
@@ -1732,7 +1928,7 @@ void BusAttachment::Internal::AllJoynSignalHandler(const InterfaceDescription::M
                     (*pl)->PropertyChanged(entries[i].v_dictEntry.key->v_string.str, entries[i].v_dictEntry.val);
                 }
 
-                args[2].Get("a{s}", &num, &entries);
+                args[2].Get("as", &num, &entries);
                 for (unsigned i = 0; i < num; ++i) {
                     // invalidated params
                     (*pl)->PropertyChanged(entries[i].v_string.str, NULL);
@@ -1897,6 +2093,80 @@ QStatus BusAttachment::GetKeyExpiration(const qcc::String& guid, uint32_t& timeo
         }
         return status;
     }
+}
+
+QStatus BusAttachment::OnAppSuspend()
+{
+    if (!IsConnected()) {
+        return ER_BUS_NOT_CONNECTED;
+    }
+
+    Message reply(*this);
+
+    const ProxyBusObject& alljoynObj = this->GetAllJoynProxyObj();
+    QStatus status = alljoynObj.MethodCall(org::alljoyn::Bus::InterfaceName, "OnAppSuspend", NULL, 0, reply);
+    if (ER_OK == status) {
+        uint32_t disposition;
+        status = reply->GetArgs("u", &disposition);
+        if (ER_OK == status) {
+            switch (disposition) {
+            case ALLJOYN_ONAPPSUSPEND_REPLY_SUCCESS:
+                break;
+
+            case ALLJOYN_ONAPPSUSPEND_REPLY_FAILED:
+                status = ER_ALLJOYN_ONAPPSUSPEND_REPLY_FAILED;
+                break;
+
+            case ALLJOYN_ONAPPSUSPEND_REPLY_NO_SUPPORT:
+                status = ER_ALLJOYN_ONAPPSUSPEND_REPLY_UNSUPPORTED;
+                break;
+
+            default:
+                status = ER_BUS_UNEXPECTED_DISPOSITION;
+                break;
+            }
+        }
+    } else {
+        QCC_LogError(status, ("%s.OnAppSuspend returned ERROR_MESSAGE (error=%s)", org::alljoyn::Bus::InterfaceName, reply->GetErrorDescription().c_str()));
+    }
+    return status;
+}
+
+QStatus BusAttachment::OnAppResume()
+{
+    if (!IsConnected()) {
+        return ER_BUS_NOT_CONNECTED;
+    }
+
+    Message reply(*this);
+
+    const ProxyBusObject& alljoynObj = this->GetAllJoynProxyObj();
+    QStatus status = alljoynObj.MethodCall(org::alljoyn::Bus::InterfaceName, "OnAppResume", NULL, 0, reply);
+    if (ER_OK == status) {
+        uint32_t disposition;
+        status = reply->GetArgs("u", &disposition);
+        if (ER_OK == status) {
+            switch (disposition) {
+            case ALLJOYN_ONAPPRESUME_REPLY_SUCCESS:
+                break;
+
+            case ALLJOYN_ONAPPRESUME_REPLY_FAILED:
+                status = ER_ALLJOYN_ONAPPRESUME_REPLY_FAILED;
+                break;
+
+            case ALLJOYN_ONAPPRESUME_REPLY_NO_SUPPORT:
+                status = ER_ALLJOYN_ONAPPRESUME_REPLY_UNSUPPORTED;
+                break;
+
+            default:
+                status = ER_BUS_UNEXPECTED_DISPOSITION;
+                break;
+            }
+        }
+    } else {
+        QCC_LogError(status, ("%s.OnAppResume returned ERROR_MESSAGE (error=%s)", org::alljoyn::Bus::InterfaceName, reply->GetErrorDescription().c_str()));
+    }
+    return status;
 }
 
 }

@@ -28,10 +28,10 @@
 
 #include <qcc/String.h>
 #include <qcc/IPAddress.h>
-
+#include <qcc/IfConfig.h>
 #include <alljoyn/TransportMask.h>
 
-#include <Status.h>
+#include <alljoyn/Status.h>
 #include <Callback.h>
 
 namespace ajn {
@@ -146,6 +146,34 @@ class IpNameService {
                      Callback<void, const qcc::String&, const qcc::String&, std::vector<qcc::String>&, uint8_t>* cb);
 
     /**
+     * @brief Creat a virtual network interface. In normal cases WiFi-Direct
+     * creates a soft-AP for a temporary network. In some OSs like WinRT, there is
+     * no API to detect the presence of the soft-AP. Thus we need to manually create
+     * a virtual network interface for it.
+     *
+     * @param entry Contains the network interface parameters
+     *
+     * @return Status of the operation.  Returns ER_OK on success.
+     *
+     * @see qcc::IfConfig()
+     * @see qcc::IfConfigEntry
+     */
+    QStatus CreateVirtualInterface(const qcc::IfConfigEntry& entry);
+
+    /**
+     * @brief Delete a virtual network interface. In normal cases WiFi-Direct
+     * creates a soft-AP for a temporary network. Once the P2P keep-alive connection is
+     * terminated, we delete the virual network interface that represents the
+     * soft-AP.
+     *
+     * @param ifceName The virtual network interface name
+     *
+     * @return Status of the operation.  Returns ER_OK on success.
+     *
+     */
+    QStatus DeleteVirtualInterface(const qcc::String& ifceName);
+
+    /**
      * @brief Enable the name service to advertise over the provided network interface
      *     on behalf of the specified transport.
      *
@@ -241,13 +269,15 @@ class IpNameService {
      *
      *     transportMask,
      *     reliableIPv4Port, reliableIPv6Port,
-     *     unreliableIPv4Port, unreliableIPv6Port
+     *     unreliableIPv4Port, unreliableIPv6Port,
+     *     enableReliableIPv4, enableReliableIPv6,
+     *     enableUnreliableIPv4, enableUnreliableIPv6
      *
      * In many cases, the transports will not support all combinations.  For
      * example, the tcp transport currently only supports reliable IPv4
      * connections, and so the call for this transport might be:
      *
-     *     SetEndpointsForTransport(TRANSPORT_WLAN, 9955, 0, 0, 0);
+     *     SetEndpointsForTransport(TRANSPORT_WLAN, 9955, 0, 0, 0, true, false, false, false);
      *
      * The Android Compatibility Test Suite demands that an Android phone may
      * not hold an open socket in the quiescent state.  Since we provide a
@@ -264,18 +294,32 @@ class IpNameService {
      *
      * @param transportMask A bitmask containing the transport handling the specified
      *     endpoints.
-     * @param reliableIPv4Port If zero, indicates this protocol is not enabled.  If
-     *     non-zero, indicates the port number of a server listening for connections.
-     * @param reliableIPv6Port If zero, indicates this protocol is not enabled.  If
-     *     non-zero, indicates the port number of a server listening for connections.
-     * @param unreliableIPv4Port If zero, indicates this protocol is not enabled.  If
-     *     non-zero, indicates the port number of a server listening for connections.
-     * @param unreliableIPv6Port If zero, indicates this protocol is not enabled.  If
-     *     non-zero, indicates the port number of a server listening for connections.
+     * @param reliableIPv4Port Indicates the port number of a server listening for
+     *     connections if enableReliableIPv4 is true
+     * @param reliableIPv6Port Indicates the port number of a server listening for
+     *     connections if enableUnreliableIPv4 is true
+     * @param unreliableIPv4Port Indicates the port number of a server listening for
+     *     connections if enableReliableIPv6 is true
+     * @param unreliableIPv6Port Indicates the port number of a server listening for
+     *     connections if enableUnreliableIPv6 is true.
+     * @param enableReliableIPv4
+     *     - true indicates this protocol is enabled.
+     *     - false indicates this protocol is not enabled.
+     * @param enableReliableIPv6
+     *     - true indicates this protocol is enabled.
+     *     - false indicates this protocol is not enabled.
+     * @param enableUnreliableIPv4
+     *     - true indicates this protocol is enabled.
+     *     - false indicates this protocol is not enabled.
+     * @param enableUnreliableIPv4
+     *     - true indicates this protocol is enabled.
+     *     - false indicates this protocol is not enabled.
      */
     QStatus Enable(TransportMask transportMask,
                    uint16_t reliableIPv4Port, uint16_t reliableIPv6Port,
-                   uint16_t unreliableIPv4Port, uint16_t unreliableIPv6Port);
+                   uint16_t unreliableIPv4Port, uint16_t unreliableIPv6Port,
+                   bool enableReliableIPv4, bool enableReliableIPv6,
+                   bool enableUnreliableIPv4, bool enableUnreliableIPv6);
 
     /**
      * @brief Ask the name service whether or not it thinks there is or is not a
@@ -323,8 +367,12 @@ class IpNameService {
      * @param transportMask A bitmask containing the transport requesting the
      *     advertisement.
      * @param wkn The well-known name to advertise.
+     * @param quietly The quietly parameter, if true, specifies to not do
+     *     gratuitous advertisements (send periodic is-at messages indicating we
+     *     have the provided name avialable) but do respond to who-has requests
+     *     for the name.
      */
-    QStatus AdvertiseName(TransportMask transportMask, const qcc::String& wkn);
+    QStatus AdvertiseName(TransportMask transportMask, const qcc::String& wkn, bool quietly = false);
 
     /**
      * @brief Stop advertising a well-known name over the network interfaces
@@ -335,6 +383,16 @@ class IpNameService {
      * @param wkn The well-known name to stop advertising.
      */
     QStatus CancelAdvertiseName(TransportMask transportMask, const qcc::String& wkn);
+
+    /**
+     * @brief Handle the suspending event of the process. Release exclusive socket file descriptor and port.
+     */
+    QStatus OnProcSuspend();
+
+    /**
+     * @brief Handle the resuming event of the process. Re-acquire exclusive socket file descriptor and port.
+     */
+    QStatus OnProcResume();
 
   private:
     /**

@@ -27,7 +27,7 @@
 #include <alljoyn/Message.h>
 #include <alljoyn/version.h>
 
-#include <Status.h>
+#include <alljoyn/Status.h>
 
 /* Private files included for unit testing */
 #include <PeerState.h>
@@ -95,28 +95,34 @@ class MyMessage : public _Message {
 
     QStatus MethodCall(const char* destination,
                        const char* objPath,
-                       const char* interface,
+                       const char* iface,
                        const char* methodName,
                        const MsgArg* argList,
                        size_t numArgs,
                        uint8_t flags = 0)
     {
         qcc::String sig = MsgArg::Signature(argList, numArgs);
-        return CallMsg(sig, destination, 0, objPath, interface, methodName, argList, numArgs, flags);
+        return CallMsg(sig, destination, 0, objPath, iface, methodName, argList, numArgs, flags);
     }
 
     QStatus Signal(const char* destination,
                    const char* objPath,
-                   const char* interface,
+                   const char* iface,
                    const char* signalName,
                    const MsgArg* argList,
                    size_t numArgs)
     {
         qcc::String sig = MsgArg::Signature(argList, numArgs);
-        return SignalMsg(sig, destination, 0, objPath, interface, signalName, argList, numArgs, 0, 0);
+        return SignalMsg(sig, destination, 0, objPath, iface, signalName, argList, numArgs, 0, 0);
     }
 
     QStatus UnmarshalBody() { return UnmarshalArgs("*"); }
+
+    QStatus Read(RemoteEndpoint& ep, const qcc::String& endpointName, bool pedantic = true)
+    {
+        QStatus test = _Message::Read(ep, pedantic);
+        return test;
+    }
 
     QStatus Unmarshal(RemoteEndpoint& ep, const qcc::String& endpointName, bool pedantic = true)
     {
@@ -255,15 +261,20 @@ TEST(MarshalTest, TestMsgUnpack) {
     MsgArg args[4];
     size_t numArgs = ArraySize(args);
     double d = 0.9;
-    RemoteEndpoint ep(*bus, false, "", &stream, "dummy", false);
-    ep.GetFeatures().handlePassing = true;
+
+    TestPipe* pStream = &stream;
+    static const bool falsiness = false;
+    RemoteEndpoint ep(*bus, falsiness, String::Empty, pStream);
+    ep->GetFeatures().handlePassing = true;
 
     MsgArg::Set(args, numArgs, "usyd", 4, "hello", 8, d);
     status = msg.MethodCall("a.b.c", "/foo/bar", "foo.bar", "test", args, numArgs);
     ASSERT_EQ(ER_OK, status) << "  Actual Status: " << QCC_StatusText(status);
 
-
     status = msg.Deliver(ep);
+    ASSERT_EQ(ER_OK, status) << "  Actual Status: " << QCC_StatusText(status);
+
+    status = msg.Read(ep, ":88.88");
     ASSERT_EQ(ER_OK, status) << "  Actual Status: " << QCC_StatusText(status);
 
     status = msg.Unmarshal(ep, ":88.88");
@@ -271,7 +282,6 @@ TEST(MarshalTest, TestMsgUnpack) {
 
     status = msg.UnmarshalBody();
     ASSERT_EQ(ER_OK, status) << "  Actual Status: " << QCC_StatusText(status);
-
 
     uint32_t i;
     const char* s;
@@ -502,8 +512,10 @@ static QStatus TestMarshal(const MsgArg* argList, size_t numArgs, const char* ex
     MyMessage msg(*fuzzingBus);
     errString.clear();
 
-    RemoteEndpoint ep(*fuzzingBus, false, "", &stream, "dummy", false);
-    ep.GetFeatures().handlePassing = true;
+    TestPipe* pStream = &stream;
+    static const bool falsiness = false;
+    RemoteEndpoint ep(*fuzzingBus, falsiness, String::Empty, pStream);
+    ep->GetFeatures().handlePassing = true;
 
     if (numArgs == 0) {
         if (!quiet) printf("Empty arg.v_struct.Elements, arg.v_struct.numElements\n");
@@ -531,6 +543,13 @@ static QStatus TestMarshal(const MsgArg* argList, size_t numArgs, const char* ex
 
     if (fuzzing) {
         Fuzz(stream);
+    }
+
+    status = msg.Read(ep, ":88.88");
+    if (status != ER_OK) {
+        if (!quiet) printf("Message::Read status:%s\n", QCC_StatusText(status));
+        else errString += "Message::Read status : " + static_cast<qcc::String>(QCC_StatusText(status)) + "\n";
+        return status;
     }
 
     status = msg.Unmarshal(ep, ":88.88");
@@ -1378,6 +1397,7 @@ TEST(MarshalTest, noFuzzing) {
     EXPECT_EQ(ER_OK, status) << "  Actual Status: " << QCC_StatusText(status) << errString.c_str();
     fuzzingBus->Stop();
     fuzzingBus->Join();
+    delete fuzzingBus;
     fuzzingBus = NULL;
 }
 TEST(MarshalTest, fuzzing) {
@@ -1395,6 +1415,7 @@ TEST(MarshalTest, fuzzing) {
     EXPECT_TRUE(foundExpectedFuzzingStatus(status)) << "Actual Status: " << QCC_StatusText(status) << errString.c_str();
     fuzzingBus->Stop();
     fuzzingBus->Join();
+    delete fuzzingBus;
     fuzzingBus = NULL;
 
 }

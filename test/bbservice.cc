@@ -44,7 +44,7 @@
 #include <alljoyn/MsgArg.h>
 #include <alljoyn/version.h>
 
-#include <Status.h>
+#include <alljoyn/Status.h>
 
 
 #define QCC_MODULE "ALLJOYN"
@@ -169,6 +169,14 @@ class MyAuthListener : public AuthListener {
 
         if (g_keyExpiration != 0xFFFFFFFF) {
             creds.SetExpiration(g_keyExpiration);
+        }
+
+        if (strcmp(authMechanism, "ALLJOYN_PIN_KEYX") == 0) {
+            if (credMask & AuthListener::CRED_PASSWORD) {
+                creds.SetPassword("ABCDEFGH");
+                printf("AuthListener returning fixed pin \"%s\" for %s\n", creds.GetPassword().c_str(), authMechanism);
+            }
+            return RequestCredentialsResponse(context, true, creds);
         }
 
         if (strcmp(authMechanism, "ALLJOYN_SRP_KEYX") == 0) {
@@ -429,7 +437,7 @@ class LocalTestObject : public BusObject {
   public:
 
     LocalTestObject(BusAttachment& bus, const char* path, unsigned long reportInterval, const SessionOpts& opts) :
-        BusObject(bus, path),
+        BusObject(path),
         reportInterval(reportInterval),
         prop_str_val("hello world"),
         prop_ro_str("I cannot be written"),
@@ -473,7 +481,7 @@ class LocalTestObject : public BusObject {
     void ObjectRegistered(void)
     {
         QStatus status;
-        Message reply(bus);
+        Message reply(*g_msgBus);
 
         /* Enable concurrent callbacks since some of the calls below could block */
         g_msgBus->EnableConcurrentCallbacks();
@@ -489,12 +497,12 @@ class LocalTestObject : public BusObject {
             QCC_LogError(status, ("BindSessionPort failed"));
         }
         /* Add rule for receiving test signals */
-        status = bus.AddMatch("type='signal',interface='org.alljoyn.alljoyn_test',member='my_signal'");
+        status = g_msgBus->AddMatch("type='signal',interface='org.alljoyn.alljoyn_test',member='my_signal'");
         if (status != ER_OK) {
             QCC_LogError(status, ("Failed to register Match rule for 'org.alljoyn.alljoyn_test.my_signal'"));
         }
         /* Request a well-known name */
-        status = bus.RequestName(g_wellKnownName.c_str(), DBUS_NAME_FLAG_REPLACE_EXISTING | DBUS_NAME_FLAG_DO_NOT_QUEUE);
+        status = g_msgBus->RequestName(g_wellKnownName.c_str(), DBUS_NAME_FLAG_REPLACE_EXISTING | DBUS_NAME_FLAG_DO_NOT_QUEUE);
         if (status != ER_OK) {
             QCC_LogError(status, ("RequestName(%s) failed.", g_wellKnownName.c_str()));
             return;
@@ -533,12 +541,12 @@ class LocalTestObject : public BusObject {
         }
         if (g_ping_back) {
             MsgArg pingArg("s", "pingback");
-            const InterfaceDescription* ifc = bus.GetInterface(::org::alljoyn::alljoyn_test::InterfaceName);
+            const InterfaceDescription* ifc = g_msgBus->GetInterface(::org::alljoyn::alljoyn_test::InterfaceName);
             if (ifc) {
                 const InterfaceDescription::Member* pingMethod = ifc->GetMember("my_ping");
 
                 ProxyBusObject remoteObj;
-                remoteObj = ProxyBusObject(bus, msg->GetSender(), ::org::alljoyn::alljoyn_test::ObjectPath, msg->GetSessionId());
+                remoteObj = ProxyBusObject(*g_msgBus, msg->GetSender(), ::org::alljoyn::alljoyn_test::ObjectPath, msg->GetSessionId());
                 remoteObj.AddInterface(*ifc);
                 /*
                  * Make a fire-and-forget method call. If the signal was encrypted encrypt the ping
@@ -665,6 +673,7 @@ static void usage(void)
     printf("Usage: bbservice [-h <name>] [-m] [-e] [-x] [-i #] [-n <name>] [-b] [-t] [-r] [-l]\n\n");
     printf("Options:\n");
     printf("   -h                    = Print this help message\n");
+    printf("   -?                    = Print this help message\n");
     printf("   -k <key store name>   = The key store file name\n");
     printf("   -kx #                 = Authentication key expiration (seconds)\n");
     printf("   -m                    = Session is a multi-point session\n");
@@ -676,6 +685,7 @@ static void usage(void)
     printf("   -t                    = Advertise over TCP (enables selective advertising)\n");
     printf("   -l                    = Advertise locally (enables selective advertising)\n");
     printf("   -r                    = Advertise using the Rendezvous Server (enables selective advertising)\n");
+    printf("   -w                    = Advertise over Wi-Fi Direct (enables selective advertising)\n");
     printf("   -a                    = Cancel advertising while servicing a single client (causes rediscovery between iterations)\n");
     printf("   -p                    = Respond to an incoming signal by pinging back to the sender\n");
 }
@@ -699,7 +709,7 @@ int main(int argc, char** argv)
 
     /* Parse command line args */
     for (int i = 1; i < argc; ++i) {
-        if (0 == strcmp("-h", argv[i])) {
+        if (0 == strcmp("-h", argv[i]) || 0 == strcmp("-?", argv[i])) {
             usage();
             exit(0);
         } else if (0 == strcmp("-p", argv[i])) {
@@ -764,6 +774,8 @@ int main(int argc, char** argv)
             opts.transports |= TRANSPORT_LOCAL;
         } else if (0 == strcmp("-r", argv[i])) {
             opts.transports |= TRANSPORT_ICE;
+        } else if (0 == strcmp("-w", argv[i])) {
+            opts.transports |= TRANSPORT_WFD;
         } else if (0 == strcmp("-a", argv[i])) {
             g_cancelAdvertise = true;
         } else {
@@ -786,11 +798,7 @@ int main(int argc, char** argv)
     qcc::String clientArgs = env->Find("DBUS_STARTER_ADDRESS");
 
     if (clientArgs.empty()) {
-#ifdef _WIN32
-        clientArgs = env->Find("BUS_ADDRESS", "tcp:addr=127.0.0.1,port=9956");
-#else
-        clientArgs = env->Find("BUS_ADDRESS", "unix:abstract=alljoyn");
-#endif
+        clientArgs = env->Find("BUS_ADDRESS");
     }
 
     /* Create message bus */
@@ -839,14 +847,18 @@ int main(int argc, char** argv)
     g_msgBus->RegisterBusObject(testObj);
 
 
-    g_msgBus->EnablePeerSecurity("ALLJOYN_SRP_KEYX ALLJOYN_RSA_KEYX ALLJOYN_SRP_LOGON", new MyAuthListener(), keyStore, keyStore != NULL);
+    g_msgBus->EnablePeerSecurity("ALLJOYN_SRP_KEYX ALLJOYN_PIN_KEYX ALLJOYN_RSA_KEYX ALLJOYN_SRP_LOGON", new MyAuthListener(), keyStore, keyStore != NULL);
     /*
      * Pre-compute logon entry for user sleepy
      */
     g_msgBus->AddLogonEntry("ALLJOYN_SRP_LOGON", "sleepy", "123456");
 
     /* Connect to the daemon */
-    status = g_msgBus->Connect(clientArgs.c_str());
+    if (clientArgs.empty()) {
+        status = g_msgBus->Connect();
+    } else {
+        status = g_msgBus->Connect(clientArgs.c_str());
+    }
     if (ER_OK != status) {
         QCC_LogError(status, ("Failed to connect to \"%s\"", clientArgs.c_str()));
     }
@@ -861,9 +873,7 @@ int main(int argc, char** argv)
     g_msgBus->UnregisterBusObject(testObj);
 
     /* Clean up msg bus */
-    BusAttachment* deleteMe = g_msgBus;
-    g_msgBus = NULL;
-    delete deleteMe;
+    delete g_msgBus;
     delete g_myBusListener;
 
     printf("%s exiting with status %d (%s)\n", argv[0], status, QCC_StatusText(status));

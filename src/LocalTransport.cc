@@ -44,7 +44,6 @@
 #include "AllJoynPeerObj.h"
 #include "BusUtil.h"
 #include "BusInternal.h"
-#include "PermissionMgr.h"
 
 #define QCC_MODULE "LOCAL_TRANSPORT"
 
@@ -52,6 +51,31 @@ using namespace std;
 using namespace qcc;
 
 namespace ajn {
+
+
+static const uint32_t LOCAL_ENDPOINT_CONCURRENCY = 4;
+
+
+class _LocalEndpoint::Dispatcher : public qcc::Timer, public qcc::AlarmListener {
+  public:
+    Dispatcher(_LocalEndpoint* endpoint, uint32_t concurrency = LOCAL_ENDPOINT_CONCURRENCY) : Timer("lepDisp", true, concurrency, true, 10), AlarmListener(), endpoint(endpoint) { }
+    QStatus DispatchMessage(Message& msg);
+
+    void AlarmTriggered(const qcc::Alarm& alarm, QStatus reason);
+
+  private:
+    _LocalEndpoint* endpoint;
+};
+
+class _LocalEndpoint::DeferredCallbacks : public qcc::AlarmListener {
+  public:
+    DeferredCallbacks(_LocalEndpoint* ep) : endpoint(ep) { }
+
+    void AlarmTriggered(const qcc::Alarm& alarm, QStatus reason);
+
+  private:
+    _LocalEndpoint* endpoint;
+};
 
 LocalTransport::~LocalTransport()
 {
@@ -62,19 +86,19 @@ LocalTransport::~LocalTransport()
 QStatus LocalTransport::Start()
 {
     isStoppedEvent.ResetEvent();
-    return localEndpoint.Start();
+    return localEndpoint->Start();
 }
 
 QStatus LocalTransport::Stop()
 {
-    QStatus status = localEndpoint.Stop();
+    QStatus status = localEndpoint->Stop();
     isStoppedEvent.SetEvent();
     return status;
 }
 
 QStatus LocalTransport::Join()
 {
-    QStatus status = localEndpoint.Join();
+    QStatus status = localEndpoint->Join();
     /* Pend caller until transport is stopped */
     Event::Wait(isStoppedEvent);
     return status;
@@ -85,9 +109,9 @@ bool LocalTransport::IsRunning()
     return !isStoppedEvent.IsSet();
 }
 
-class LocalEndpoint::ReplyContext {
+class _LocalEndpoint::ReplyContext {
   public:
-    ReplyContext(LocalEndpoint* ep,
+    ReplyContext(LocalEndpoint ep,
                  MessageReceiver* receiver,
                  MessageReceiver::ReplyHandler handler,
                  const InterfaceDescription::Member* method,
@@ -104,14 +128,15 @@ class LocalEndpoint::ReplyContext {
     {
         uint32_t zero = 0;
         void* tempContext = (void*)this;
-        alarm = Alarm(timeout, ep, tempContext, zero);
+        AlarmListener* listener = ep.unwrap();
+        alarm = Alarm(timeout, listener, tempContext, zero);
     }
 
     ~ReplyContext() {
-        ep->GetBus().GetInternal().GetTimer().RemoveAlarm(alarm, true /* block if alarm in progress */);
+        ep->replyTimer.RemoveAlarm(alarm, false /* don't block if alarm in progress */);
     }
 
-    LocalEndpoint* ep;                           /* The endpoint this reply context is associated with */
+    LocalEndpoint ep;                            /* The endpoint this reply context is associated with */
     MessageReceiver* receiver;                   /* The object to receive the reply */
     MessageReceiver::ReplyHandler handler;       /* The receiving object's handler function */
     const InterfaceDescription::Member* method;  /* The method that was called */
@@ -125,14 +150,16 @@ class LocalEndpoint::ReplyContext {
     ReplyContext operator=(const ReplyContext& other);
 };
 
-LocalEndpoint::LocalEndpoint(BusAttachment& bus) :
-    BusEndpoint(BusEndpoint::ENDPOINT_TYPE_LOCAL),
-    dispatcher(this),
-    deferredCallbacks(this),
+_LocalEndpoint::_LocalEndpoint(BusAttachment& bus, uint32_t concurrency) :
+    _BusEndpoint(ENDPOINT_TYPE_LOCAL),
+    dispatcher(new Dispatcher(this, concurrency)),
+    deferredCallbacks(new DeferredCallbacks(this)),
     running(false),
-    bus(bus),
+    isRegistered(false),
+    bus(&bus),
     objectsLock(),
     replyMapLock(),
+    replyTimer("replyTimer", true),
     dbusObj(NULL),
     alljoynObj(NULL),
     alljoynDebugObj(NULL),
@@ -140,67 +167,93 @@ LocalEndpoint::LocalEndpoint(BusAttachment& bus) :
 {
 }
 
-LocalEndpoint::~LocalEndpoint()
+_LocalEndpoint::~_LocalEndpoint()
 {
     QCC_DbgHLPrintf(("LocalEndpoint~LocalEndpoint"));
+    /*
+     * If bus is NULL the default constructor was used so this is just a placeholder endpoint
+     */
+    if (bus) {
+        running = false;
 
-    running = false;
+        /*
+         * Delete any stale reply contexts
+         */
+        replyMapLock.Lock(MUTEX_CONTEXT);
+        for (map<uint32_t, ReplyContext*>::iterator iter = replyMap.begin(); iter != replyMap.end(); ++iter) {
+            QCC_DbgHLPrintf(("LocalEndpoint~LocalEndpoint deleting reply handler for serial %u", iter->second->serial));
+            delete iter->second;
+        }
+        replyMap.clear();
+        replyMapLock.Unlock(MUTEX_CONTEXT);
+        /*
+         * Unregister all application registered bus objects
+         */
+        unordered_map<const char*, BusObject*, Hash, PathEq>::iterator it = localObjects.begin();
+        while (it != localObjects.end()) {
+            BusObject* obj = it->second;
+            UnregisterBusObject(*obj);
+            it = localObjects.begin();
+        }
 
-    /*
-     * Delete any stale reply contexts
-     */
-    replyMapLock.Lock(MUTEX_CONTEXT);
-    for (map<uint32_t, ReplyContext*>::iterator iter = replyMap.begin(); iter != replyMap.end(); ++iter) {
-        QCC_DbgHLPrintf(("LocalEndpoint~LocalEndpoint deleting reply handler for serial %u", iter->second->serial));
-        delete iter->second;
-    }
-    replyMap.clear();
-    replyMapLock.Unlock(MUTEX_CONTEXT);
-    /*
-     * Unregister all application registered bus objects
-     */
-    STL_NAMESPACE_PREFIX::unordered_map<const char*, BusObject*, Hash, PathEq>::iterator it = localObjects.begin();
-    while (it != localObjects.end()) {
-        BusObject* obj = it->second;
-        UnregisterBusObject(*obj);
-        it = localObjects.begin();
-    }
-    /*
-     * Unregister AllJoyn registered bus objects
-     */
-    if (dbusObj) {
-        delete dbusObj;
-        dbusObj = NULL;
-    }
-    if (alljoynObj) {
-        delete alljoynObj;
-        alljoynObj = NULL;
-    }
-    if (alljoynDebugObj) {
-        delete alljoynDebugObj;
-        alljoynDebugObj = NULL;
-    }
-    if (peerObj) {
-        delete peerObj;
-        peerObj = NULL;
+        /*
+         * Shutdown the dispatcher and deferredCallbacks
+         */
+        if (dispatcher) {
+            delete dispatcher;
+            dispatcher = NULL;
+        }
+
+        if (deferredCallbacks) {
+            delete deferredCallbacks;
+            deferredCallbacks = NULL;
+        }
+
+        /*
+         * Unregister AllJoyn registered bus objects
+         */
+        if (dbusObj) {
+            delete dbusObj;
+            dbusObj = NULL;
+        }
+        if (alljoynObj) {
+            delete alljoynObj;
+            alljoynObj = NULL;
+        }
+        if (alljoynDebugObj) {
+            delete alljoynDebugObj;
+            alljoynDebugObj = NULL;
+        }
+        if (peerObj) {
+            delete peerObj;
+            peerObj = NULL;
+        }
     }
 }
 
-QStatus LocalEndpoint::Start()
+QStatus _LocalEndpoint::Start()
 {
     QStatus status = ER_OK;
 
     /* Start the dispatcher */
-    status = dispatcher.Start();
+    if (!dispatcher) {
+        return ER_BUS_NO_ENDPOINT;
+    }
+    status = dispatcher->Start();
+
+    /* Start the replyTimer */
+    if (status == ER_OK) {
+        status = replyTimer.Start();
+    }
 
     /* Set the local endpoint's unique name */
-    SetUniqueName(bus.GetInternal().GetRouter().GenerateUniqueName());
+    SetUniqueName(bus->GetInternal().GetRouter().GenerateUniqueName());
 
     if (!dbusObj) {
         /* Register well known org.freedesktop.DBus remote object */
-        const InterfaceDescription* intf = bus.GetInterface(org::freedesktop::DBus::InterfaceName);
+        const InterfaceDescription* intf = bus->GetInterface(org::freedesktop::DBus::InterfaceName);
         if (intf) {
-            dbusObj = new ProxyBusObject(bus, org::freedesktop::DBus::WellKnownName, org::freedesktop::DBus::ObjectPath, 0);
+            dbusObj = new ProxyBusObject(*bus, org::freedesktop::DBus::WellKnownName, org::freedesktop::DBus::ObjectPath, 0);
             dbusObj->AddInterface(*intf);
         } else {
             status = ER_BUS_NO_SUCH_INTERFACE;
@@ -209,9 +262,9 @@ QStatus LocalEndpoint::Start()
 
     if (!alljoynObj && (ER_OK == status)) {
         /* Register well known org.alljoyn.Bus remote object */
-        const InterfaceDescription* mintf = bus.GetInterface(org::alljoyn::Bus::InterfaceName);
+        const InterfaceDescription* mintf = bus->GetInterface(org::alljoyn::Bus::InterfaceName);
         if (mintf) {
-            alljoynObj = new ProxyBusObject(bus, org::alljoyn::Bus::WellKnownName, org::alljoyn::Bus::ObjectPath, 0);
+            alljoynObj = new ProxyBusObject(*bus, org::alljoyn::Bus::WellKnownName, org::alljoyn::Bus::ObjectPath, 0);
             alljoynObj->AddInterface(*mintf);
         } else {
             status = ER_BUS_NO_SUCH_INTERFACE;
@@ -220,7 +273,7 @@ QStatus LocalEndpoint::Start()
 
     /* Initialize the peer object */
     if (!peerObj && (ER_OK == status)) {
-        peerObj = new AllJoynPeerObj(bus);
+        peerObj = new AllJoynPeerObj(*bus);
         status = peerObj->Init();
     }
 
@@ -232,40 +285,62 @@ QStatus LocalEndpoint::Start()
     /* Local endpoint is up and running, register with router */
     if (ER_OK == status) {
         running = true;
-        bus.GetInternal().GetRouter().RegisterEndpoint(*this, true);
+        BusEndpoint busEndpoint = BusEndpoint::wrap(this);
+        bus->GetInternal().GetRouter().RegisterEndpoint(busEndpoint);
+        isRegistered = true;
     }
     return status;
 }
 
-QStatus LocalEndpoint::Stop(void)
+QStatus _LocalEndpoint::Stop(void)
 {
     QCC_DbgTrace(("LocalEndpoint::Stop"));
 
-    if (running) {
-        bus.GetInternal().GetRouter().UnregisterEndpoint(*this);
-    }
     /* Local endpoint not longer running */
     running = false;
 
     if (peerObj) {
         peerObj->Stop();
     }
+
     /* Stop the dispatcher */
-    dispatcher.Stop();
+    if (dispatcher) {
+        dispatcher->Stop();
+    }
+
+    /* Stop the replyTimer */
+    replyTimer.Stop();
 
     return ER_OK;
 }
 
-QStatus LocalEndpoint::Join(void)
+QStatus _LocalEndpoint::Join(void)
 {
+    /*
+     * Unregister the localEndpoint from the router
+     * This must be done in Join rather than Stop since UnregisteringEndpoint may block
+     */
+    if (isRegistered) {
+        bus->GetInternal().GetRouter().UnregisterEndpoint(this->GetUniqueName(), this->GetEndpointType());
+        isRegistered = false;
+    }
+
     if (peerObj) {
         peerObj->Join();
     }
-    dispatcher.Join();
+
+    /* Join the dispatcher */
+    if (dispatcher) {
+        dispatcher->Join();
+    }
+
+    /* Join the replyTimer */
+    replyTimer.Join();
+
     return ER_OK;
 }
 
-QStatus LocalEndpoint::Diagnose(Message& message)
+QStatus _LocalEndpoint::Diagnose(Message& message)
 {
     QStatus status;
     BusObject* obj = FindLocalObject(message->GetObjectPath());
@@ -286,7 +361,7 @@ QStatus LocalEndpoint::Diagnose(Message& message)
     return status;
 }
 
-QStatus LocalEndpoint::PeerInterface(Message& message)
+QStatus _LocalEndpoint::PeerInterface(Message& message)
 {
     if (strcmp(message->GetMemberName(), "Ping") == 0) {
         QStatus status = message->UnmarshalArgs("", "");
@@ -294,7 +369,8 @@ QStatus LocalEndpoint::PeerInterface(Message& message)
             return status;
         }
         message->ReplyMsg(message, NULL, 0);
-        return bus.GetInternal().GetRouter().PushMessage(message, *this);
+        BusEndpoint busEndpoint = BusEndpoint::wrap(this);
+        return bus->GetInternal().GetRouter().PushMessage(message, busEndpoint);
     }
     if (strcmp(message->GetMemberName(), "GetMachineId") == 0) {
         QStatus status = message->UnmarshalArgs("", "s");
@@ -303,32 +379,50 @@ QStatus LocalEndpoint::PeerInterface(Message& message)
         }
         MsgArg replyArg(ALLJOYN_STRING);
         // @@TODO Need OS specific support for returning a machine id GUID use the bus id for now
-        qcc::String guidStr = bus.GetInternal().GetGlobalGUID().ToString();
+        qcc::String guidStr = bus->GetInternal().GetGlobalGUID().ToString();
         replyArg.v_string.str = guidStr.c_str();
         replyArg.v_string.len = guidStr.size();
         message->ReplyMsg(message, &replyArg, 1);
-        return bus.GetInternal().GetRouter().PushMessage(message, *this);
+        BusEndpoint busEndpoint = BusEndpoint::wrap(this);
+        return bus->GetInternal().GetRouter().PushMessage(message, busEndpoint);
     }
     return ER_BUS_OBJECT_NO_SUCH_MEMBER;
 }
 
-LocalEndpoint::Dispatcher::Dispatcher(LocalEndpoint* endpoint) :
-    Timer("lepDisp", true, 4, true, 10),
-    AlarmListener(),
-    endpoint(endpoint)
-{
-}
 
-QStatus LocalEndpoint::Dispatcher::DispatchMessage(Message& msg)
+QStatus _LocalEndpoint::Dispatcher::DispatchMessage(Message& msg)
 {
     uint32_t zero = 0;
     void* context = new Message(msg);
     qcc::AlarmListener* localEndpointListener = this;
     Alarm alarm(zero, localEndpointListener, context, zero);
-    return AddAlarm(alarm);
+    QStatus status = AddAlarm(alarm);
+    if (status != ER_OK) {
+        Message* temp = static_cast<Message*>(context);
+        if (temp) {
+            delete temp;
+        }
+    }
+    return status;
 }
 
-void LocalEndpoint::Dispatcher::AlarmTriggered(const Alarm& alarm, QStatus reason)
+void _LocalEndpoint::EnableReentrancy()
+{
+    if (dispatcher) {
+        dispatcher->EnableReentrancy();
+    }
+}
+
+bool _LocalEndpoint::IsReentrantCall()
+{
+    if (!dispatcher) {
+        return false;
+    }
+    return dispatcher->ThreadHoldsLock();
+
+}
+
+void _LocalEndpoint::Dispatcher::AlarmTriggered(const Alarm& alarm, QStatus reason)
 {
     Message* msg = static_cast<Message*>(alarm->GetContext());
     if (msg) {
@@ -342,22 +436,25 @@ void LocalEndpoint::Dispatcher::AlarmTriggered(const Alarm& alarm, QStatus reaso
     }
 }
 
-QStatus LocalEndpoint::PushMessage(Message& message)
+QStatus _LocalEndpoint::PushMessage(Message& message)
 {
+    QStatus ret;
+
     if (running) {
+        BusEndpoint ep = bus->GetInternal().GetRouter().FindEndpoint(message->GetSender());
         /* Determine if the source of this message is local to the process */
-        bool isLocalSender = bus.GetInternal().GetRouter().FindEndpoint(message->GetSender()) == this;
-        if (isLocalSender) {
-            return DoPushMessage(message);
+        if (ep->GetEndpointType() == ENDPOINT_TYPE_LOCAL) {
+            ret = DoPushMessage(message);
         } else {
-            return dispatcher.DispatchMessage(message);
+            ret = dispatcher->DispatchMessage(message);
         }
     } else {
-        return ER_BUS_STOPPING;
+        ret = ER_BUS_STOPPING;
     }
+    return ret;
 }
 
-QStatus LocalEndpoint::DoPushMessage(Message& message)
+QStatus _LocalEndpoint::DoPushMessage(Message& message)
 {
     QStatus status = ER_OK;
 
@@ -389,7 +486,7 @@ QStatus LocalEndpoint::DoPushMessage(Message& message)
     return status;
 }
 
-QStatus LocalEndpoint::RegisterBusObject(BusObject& object)
+QStatus _LocalEndpoint::RegisterBusObject(BusObject& object)
 {
     QStatus status = ER_OK;
 
@@ -415,7 +512,7 @@ QStatus LocalEndpoint::RegisterBusObject(BusObject& object)
             off++;
             BusObject* parent = FindLocalObject(parentPath.c_str());
             if (!parent) {
-                parent = new BusObject(bus, parentPath.c_str(), true);
+                parent = new BusObject(parentPath.c_str(), true);
                 QStatus status = DoRegisterBusObject(*parent, lastParent, true);
                 if (ER_OK != status) {
                     delete parent;
@@ -438,7 +535,7 @@ QStatus LocalEndpoint::RegisterBusObject(BusObject& object)
     return status;
 }
 
-QStatus LocalEndpoint::DoRegisterBusObject(BusObject& object, BusObject* parent, bool isPlaceholder)
+QStatus _LocalEndpoint::DoRegisterBusObject(BusObject& object, BusObject* parent, bool isPlaceholder)
 {
     QCC_DbgPrintf(("RegisterBusObject %s", object.GetPath()));
     const char* objPath = object.GetPath();
@@ -453,7 +550,7 @@ QStatus LocalEndpoint::DoRegisterBusObject(BusObject& object, BusObject* parent,
     }
 
     /* Register object. */
-    QStatus status = object.DoRegistration();
+    QStatus status = object.DoRegistration(*bus);
     if (ER_OK == status) {
         /* Link new object to its parent */
         if (parent) {
@@ -471,7 +568,7 @@ QStatus LocalEndpoint::DoRegisterBusObject(BusObject& object, BusObject* parent,
          * the callbacks will be made later when the client router calls
          * OnBusConnected().
          */
-        if (bus.GetInternal().GetRouter().IsBusRunning()) {
+        if (bus->GetInternal().GetRouter().IsBusRunning()) {
             OnBusConnected();
         }
     }
@@ -479,7 +576,7 @@ QStatus LocalEndpoint::DoRegisterBusObject(BusObject& object, BusObject* parent,
     return status;
 }
 
-void LocalEndpoint::UnregisterBusObject(BusObject& object)
+void _LocalEndpoint::UnregisterBusObject(BusObject& object)
 {
     QCC_DbgPrintf(("UnregisterBusObject %s", object.GetPath()));
 
@@ -522,21 +619,21 @@ void LocalEndpoint::UnregisterBusObject(BusObject& object)
     objectsLock.Unlock(MUTEX_CONTEXT);
 }
 
-BusObject* LocalEndpoint::FindLocalObject(const char* objectPath) {
+BusObject* _LocalEndpoint::FindLocalObject(const char* objectPath) {
     objectsLock.Lock(MUTEX_CONTEXT);
-    STL_NAMESPACE_PREFIX::unordered_map<const char*, BusObject*, Hash, PathEq>::iterator iter = localObjects.find(objectPath);
+    unordered_map<const char*, BusObject*, Hash, PathEq>::iterator iter = localObjects.find(objectPath);
     BusObject* ret = (iter == localObjects.end()) ? NULL : iter->second;
     objectsLock.Unlock(MUTEX_CONTEXT);
     return ret;
 }
 
-void LocalEndpoint::UpdateSerialNumber(Message& msg)
+void _LocalEndpoint::UpdateSerialNumber(Message& msg)
 {
     uint32_t serial = msg->msgHeader.serialNum;
     /*
      * If the previous serial number is not the latest we replace it.
      */
-    if (serial != bus.GetInternal().PrevSerial()) {
+    if (serial != bus->GetInternal().PrevSerial()) {
         msg->SetSerialNumber();
         /*
          * If the message is a method call me must update the reply map
@@ -554,19 +651,19 @@ void LocalEndpoint::UpdateSerialNumber(Message& msg)
     }
 }
 
-QStatus LocalEndpoint::RegisterReplyHandler(MessageReceiver* receiver,
-                                            MessageReceiver::ReplyHandler replyHandler,
-                                            const InterfaceDescription::Member& method,
-                                            Message& methodCallMsg,
-                                            void* context,
-                                            uint32_t timeout)
+QStatus _LocalEndpoint::RegisterReplyHandler(MessageReceiver* receiver,
+                                             MessageReceiver::ReplyHandler replyHandler,
+                                             const InterfaceDescription::Member& method,
+                                             Message& methodCallMsg,
+                                             void* context,
+                                             uint32_t timeout)
 {
     QStatus status = ER_OK;
     if (!running) {
         status = ER_BUS_STOPPING;
         QCC_LogError(status, ("Local transport not running"));
     } else {
-        ReplyContext* rc =  new ReplyContext(this, receiver, replyHandler, &method, methodCallMsg, context, timeout);
+        ReplyContext* rc =  new ReplyContext(LocalEndpoint::wrap(this), receiver, replyHandler, &method, methodCallMsg, context, timeout);
         QCC_DbgPrintf(("LocalEndpoint::RegisterReplyHandler"));
         /*
          * Add reply context.
@@ -577,7 +674,7 @@ QStatus LocalEndpoint::RegisterReplyHandler(MessageReceiver* receiver,
         /*
          * Set timeout
          */
-        status = bus.GetInternal().GetTimer().AddAlarm(rc->alarm);
+        status = replyTimer.AddAlarm(rc->alarm);
         if (status != ER_OK) {
             UnregisterReplyHandler(methodCallMsg);
         }
@@ -585,7 +682,7 @@ QStatus LocalEndpoint::RegisterReplyHandler(MessageReceiver* receiver,
     return status;
 }
 
-bool LocalEndpoint::UnregisterReplyHandler(Message& methodCall)
+bool _LocalEndpoint::UnregisterReplyHandler(Message& methodCall)
 {
     replyMapLock.Lock(MUTEX_CONTEXT);
     ReplyContext* rc = RemoveReplyHandler(methodCall->msgHeader.serialNum);
@@ -601,7 +698,7 @@ bool LocalEndpoint::UnregisterReplyHandler(Message& methodCall)
 /*
  * NOTE: Must be called holding replyMapLock
  */
-LocalEndpoint::ReplyContext* LocalEndpoint::RemoveReplyHandler(uint32_t serial)
+_LocalEndpoint::ReplyContext* _LocalEndpoint::RemoveReplyHandler(uint32_t serial)
 {
     QCC_DbgPrintf(("LocalEndpoint::RemoveReplyHandler for serial=%u", serial));
     ReplyContext* rc = NULL;
@@ -614,7 +711,7 @@ LocalEndpoint::ReplyContext* LocalEndpoint::RemoveReplyHandler(uint32_t serial)
     return rc;
 }
 
-bool LocalEndpoint::PauseReplyHandlerTimeout(Message& methodCallMsg)
+bool _LocalEndpoint::PauseReplyHandlerTimeout(Message& methodCallMsg)
 {
     bool paused = false;
     if (methodCallMsg->GetType() == MESSAGE_METHOD_CALL) {
@@ -622,14 +719,14 @@ bool LocalEndpoint::PauseReplyHandlerTimeout(Message& methodCallMsg)
         map<uint32_t, ReplyContext*>::iterator iter = replyMap.find(methodCallMsg->GetCallSerial());
         if (iter != replyMap.end()) {
             ReplyContext*rc = iter->second;
-            paused = rc->ep->GetBus().GetInternal().GetTimer().RemoveAlarm(rc->alarm);
+            paused = replyTimer.RemoveAlarm(rc->alarm);
         }
         replyMapLock.Unlock();
     }
     return paused;
 }
 
-bool LocalEndpoint::ResumeReplyHandlerTimeout(Message& methodCallMsg)
+bool _LocalEndpoint::ResumeReplyHandlerTimeout(Message& methodCallMsg)
 {
     bool resumed = false;
     if (methodCallMsg->GetType() == MESSAGE_METHOD_CALL) {
@@ -637,7 +734,7 @@ bool LocalEndpoint::ResumeReplyHandlerTimeout(Message& methodCallMsg)
         map<uint32_t, ReplyContext*>::iterator iter = replyMap.find(methodCallMsg->GetCallSerial());
         if (iter != replyMap.end()) {
             ReplyContext*rc = iter->second;
-            QStatus status = rc->ep->GetBus().GetInternal().GetTimer().AddAlarm(rc->alarm);
+            QStatus status = replyTimer.AddAlarm(rc->alarm);
             if (status == ER_OK) {
                 resumed = true;
             } else {
@@ -649,10 +746,10 @@ bool LocalEndpoint::ResumeReplyHandlerTimeout(Message& methodCallMsg)
     return resumed;
 }
 
-QStatus LocalEndpoint::RegisterSignalHandler(MessageReceiver* receiver,
-                                             MessageReceiver::SignalHandler signalHandler,
-                                             const InterfaceDescription::Member* member,
-                                             const char* srcPath)
+QStatus _LocalEndpoint::RegisterSignalHandler(MessageReceiver* receiver,
+                                              MessageReceiver::SignalHandler signalHandler,
+                                              const InterfaceDescription::Member* member,
+                                              const char* srcPath)
 {
     if (!receiver) {
         return ER_BAD_ARG_1;
@@ -667,10 +764,10 @@ QStatus LocalEndpoint::RegisterSignalHandler(MessageReceiver* receiver,
     return ER_OK;
 }
 
-QStatus LocalEndpoint::UnregisterSignalHandler(MessageReceiver* receiver,
-                                               MessageReceiver::SignalHandler signalHandler,
-                                               const InterfaceDescription::Member* member,
-                                               const char* srcPath)
+QStatus _LocalEndpoint::UnregisterSignalHandler(MessageReceiver* receiver,
+                                                MessageReceiver::SignalHandler signalHandler,
+                                                const InterfaceDescription::Member* member,
+                                                const char* srcPath)
 {
     if (!receiver) {
         return ER_BAD_ARG_1;
@@ -685,7 +782,7 @@ QStatus LocalEndpoint::UnregisterSignalHandler(MessageReceiver* receiver,
     return ER_OK;
 }
 
-QStatus LocalEndpoint::UnregisterAllHandlers(MessageReceiver* receiver)
+QStatus _LocalEndpoint::UnregisterAllHandlers(MessageReceiver* receiver)
 {
     /*
      * Remove all the signal handlers for this receiver.
@@ -712,17 +809,33 @@ QStatus LocalEndpoint::UnregisterAllHandlers(MessageReceiver* receiver)
 /*
  * Alarm handler for method calls that have not received a response within the timeout period.
  */
-void LocalEndpoint::AlarmTriggered(const Alarm& alarm, QStatus reason)
+void _LocalEndpoint::AlarmTriggered(const Alarm& alarm, QStatus reason)
 {
     ReplyContext* rc = reinterpret_cast<ReplyContext*>(alarm->GetContext());
+    replyMapLock.Lock(MUTEX_CONTEXT);
+    /* Search for the ReplyContext entry in the replyMap */
+    bool found = false;
+    for (map<uint32_t, ReplyContext*>::iterator iter = replyMap.begin(); iter != replyMap.end(); iter++) {
+        if (rc == iter->second) {
+            found = true;
+            break;
+        }
+    }
+
+    if (found == false) {
+        /* If an entry for the ReplyContext is not found, it might have been deleted due to a MethodReply. */
+        replyMapLock.Unlock(MUTEX_CONTEXT);
+        return;
+    }
     uint32_t serial = rc->serial;
-    Message msg(bus);
+    Message msg(*bus);
     QStatus status = ER_OK;
 
     /*
      * Clear the encrypted flag so the error response doesn't get rejected.
      */
     rc->callFlags &= ~ALLJOYN_FLAG_ENCRYPTED;
+    replyMapLock.Unlock(MUTEX_CONTEXT);
 
     if (running) {
         QCC_DbgPrintf(("Timed out waiting for METHOD_REPLY with serial %d", serial));
@@ -734,7 +847,8 @@ void LocalEndpoint::AlarmTriggered(const Alarm& alarm, QStatus reason)
         /*
          * Forward the message via the dispatcher so we conform to our concurrency model.
          */
-        status = dispatcher.DispatchMessage(msg);
+        status = dispatcher->DispatchMessage(msg);
+
     } else {
         msg->ErrorMsg("org.alljoyn.Bus.Exiting", serial);
         HandleMethodReply(msg);
@@ -748,7 +862,7 @@ void LocalEndpoint::AlarmTriggered(const Alarm& alarm, QStatus reason)
     }
 }
 
-QStatus LocalEndpoint::HandleMethodCall(Message& message)
+QStatus _LocalEndpoint::HandleMethodCall(Message& message)
 {
     QStatus status = ER_OK;
 
@@ -779,27 +893,6 @@ QStatus LocalEndpoint::HandleMethodCall(Message& message)
     if (status == ER_OK) {
         /* Call the method handler */
         if (entry) {
-            // Disabled Peer permissions since not useful in bundled daemon use case
-#if 0
-            if (entry->member->accessPerms.size() > 0) {
-                PeerPermission::PeerPermStatus pps = PeerPermission::CanPeerDoCall(message, entry->member->accessPerms);
-                if (pps == PeerPermission::PP_DENIED) {
-                    if (message->GetType() == MESSAGE_METHOD_CALL && !(message->GetFlags() & ALLJOYN_FLAG_NO_REPLY_EXPECTED)) {
-                        qcc::String errStr;
-                        qcc::String errMsg;
-                        errStr += "org.alljoyn.Bus.";
-                        errStr += QCC_StatusText(ER_ALLJOYN_ACCESS_PERMISSION_ERROR);
-                        errMsg = message->Description();
-                        message->ErrorMsg(message, errStr.c_str(), errMsg.c_str());
-                        status = bus.GetInternal().GetRouter().PushMessage(message, *this);
-                    }
-                    return status;
-                } else if (pps == PeerPermission::PP_PENDING) {
-                    PeerPermission::PeerAuthAndHandleMethodCall(message, this, entry, threadPool, entry->member->accessPerms);
-                    return status;
-                }
-            }
-#endif
             entry->object->CallMethodHandler(entry->handler, entry->member, message, entry->context);
         }
     } else if (message->GetType() == MESSAGE_METHOD_CALL && !(message->GetFlags() & ALLJOYN_FLAG_NO_REPLY_EXPECTED)) {
@@ -840,7 +933,8 @@ QStatus LocalEndpoint::HandleMethodCall(Message& message)
             break;
         }
         message->ErrorMsg(message, errStr.c_str(), errMsg.c_str());
-        status = bus.GetInternal().GetRouter().PushMessage(message, *this);
+        BusEndpoint busEndpoint = BusEndpoint::wrap(this);
+        status = bus->GetInternal().GetRouter().PushMessage(message, busEndpoint);
     } else {
         QCC_LogError(status, ("Ignoring message %s", message->Description().c_str()));
         status = ER_OK;
@@ -851,7 +945,7 @@ QStatus LocalEndpoint::HandleMethodCall(Message& message)
     return status;
 }
 
-QStatus LocalEndpoint::HandleSignal(Message& message)
+QStatus _LocalEndpoint::HandleSignal(Message& message)
 {
     QStatus status = ER_OK;
 
@@ -895,19 +989,6 @@ QStatus LocalEndpoint::HandleSignal(Message& message)
             status = ER_OK;
         }
     } else {
-#if 0
-        list<SignalTable::Entry>::const_iterator first = callList.begin();
-        // Disabled Access perms because not useful with bundled daemon
-        if (first->member->accessPerms.size() > 0) {
-            PeerPermission::PeerPermStatus pps = PeerPermission::CanPeerDoCall(message, first->member->accessPerms);
-            if (pps == PeerPermission::PP_DENIED) {
-                return status;
-            } else if (pps == PeerPermission::PP_PENDING) {
-                PeerPermission::PeerAuthAndHandleSignalCall(message, this, callList, threadPool, first->member->accessPerms);
-                return status;
-            }
-        }
-#endif
         list<SignalTable::Entry>::const_iterator callit;
         for (callit = callList.begin(); callit != callList.end(); ++callit) {
             (callit->object->*callit->handler)(callit->member, message->GetObjectPath(), message);
@@ -916,7 +997,7 @@ QStatus LocalEndpoint::HandleSignal(Message& message)
     return status;
 }
 
-QStatus LocalEndpoint::HandleMethodReply(Message& message)
+QStatus _LocalEndpoint::HandleMethodReply(Message& message)
 {
     QStatus status = ER_OK;
 
@@ -930,7 +1011,7 @@ QStatus LocalEndpoint::HandleMethodReply(Message& message)
              * Otherwise if reply was not encrypted so return an error to the caller. Internally
              * generated messages can be identified by their sender field.
              */
-            if ((message->GetType() == MESSAGE_METHOD_RET) || (bus.GetInternal().GetLocalEndpoint().GetUniqueName() != message->GetSender())) {
+            if ((message->GetType() == MESSAGE_METHOD_RET) || (GetUniqueName() != message->GetSender())) {
                 status = ER_BUS_MESSAGE_NOT_ENCRYPTED;
             }
         } else {
@@ -966,18 +1047,18 @@ QStatus LocalEndpoint::HandleMethodReply(Message& message)
     return status;
 }
 
-void LocalEndpoint::DeferredCallbacks::AlarmTriggered(const qcc::Alarm& alarm, QStatus reason)
+void _LocalEndpoint::DeferredCallbacks::AlarmTriggered(const qcc::Alarm& alarm, QStatus reason)
 {
     if (reason == ER_OK) {
         /*
          * Allow synchronous method calls from within the object registration callbacks
          */
-        endpoint->bus.EnableConcurrentCallbacks();
+        endpoint->bus->EnableConcurrentCallbacks();
         /*
          * Call ObjectRegistered for any unregistered bus objects
          */
         endpoint->objectsLock.Lock(MUTEX_CONTEXT);
-        STL_NAMESPACE_PREFIX::unordered_map<const char*, BusObject*, Hash, PathEq>::iterator iter = endpoint->localObjects.begin();
+        unordered_map<const char*, BusObject*, Hash, PathEq>::iterator iter = endpoint->localObjects.begin();
         while (endpoint->running && (iter != endpoint->localObjects.end())) {
             if (!iter->second->isRegistered) {
                 BusObject* bo = iter->second;
@@ -996,26 +1077,28 @@ void LocalEndpoint::DeferredCallbacks::AlarmTriggered(const qcc::Alarm& alarm, Q
     }
 }
 
-void LocalEndpoint::OnBusConnected()
+void _LocalEndpoint::OnBusConnected()
 {
     /*
      * Use the local endpoint's dispatcher to call back to report the object registrations.
      */
     uint32_t zero = 0;
-    qcc::AlarmListener* localEndpointListener = &deferredCallbacks;
-    dispatcher.AddAlarm(Alarm(zero, localEndpointListener));
+    if (dispatcher) {
+        dispatcher->AddAlarm(Alarm(zero, deferredCallbacks));
+    }
 }
 
-const ProxyBusObject& LocalEndpoint::GetAllJoynDebugObj() {
+const ProxyBusObject& _LocalEndpoint::GetAllJoynDebugObj()
+{
     if (!alljoynDebugObj) {
-        /* Register well known org.alljoyn.Bus.Debug remote object */
-        alljoynDebugObj = new ProxyBusObject(bus, org::alljoyn::Daemon::WellKnownName, org::alljoyn::Daemon::Debug::ObjectPath, 0);
+        /* Register well known org.alljoyn.bus.Debug remote object */
+        alljoynDebugObj = new ProxyBusObject(*bus, org::alljoyn::Daemon::WellKnownName, org::alljoyn::Daemon::Debug::ObjectPath, 0);
         const InterfaceDescription* intf;
-        intf = bus.GetInterface(org::alljoyn::Daemon::Debug::InterfaceName);
+        intf = bus->GetInterface(org::alljoyn::Daemon::Debug::InterfaceName);
         if (intf) {
             alljoynDebugObj->AddInterface(*intf);
         }
-        intf = bus.GetInterface(org::freedesktop::DBus::Properties::InterfaceName);
+        intf = bus->GetInterface(org::freedesktop::DBus::Properties::InterfaceName);
         if (intf) {
             alljoynDebugObj->AddInterface(*intf);
         }
@@ -1024,10 +1107,5 @@ const ProxyBusObject& LocalEndpoint::GetAllJoynDebugObj() {
     return *alljoynDebugObj;
 }
 
-void LocalEndpoint::SendErrMessage(Message& message, qcc::String errStr, qcc::String description)
-{
-    message->ErrorMsg(message, errStr.c_str(), description.c_str());
-    bus.GetInternal().GetRouter().PushMessage(message, *this);
 }
 
-}

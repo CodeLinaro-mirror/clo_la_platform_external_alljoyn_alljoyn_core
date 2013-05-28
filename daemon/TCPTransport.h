@@ -29,7 +29,7 @@
 
 #include <list>
 #include <queue>
-#include <Status.h>
+#include <alljoyn/Status.h>
 
 #include <qcc/platform.h>
 #include <qcc/String.h>
@@ -48,7 +48,9 @@
 
 namespace ajn {
 
-class TCPEndpoint;
+class _TCPEndpoint;
+
+typedef qcc::ManagedObj<_TCPEndpoint> TCPEndpoint;
 
 /**
  * @brief A class for TCP Transports used in daemons.
@@ -59,8 +61,8 @@ class TCPEndpoint;
  * versions revolves around routing and discovery. This class provides a
  * specialization of class Transport for use by daemons.
  */
-class TCPTransport : public Transport, public RemoteEndpoint::EndpointListener, public qcc::Thread {
-    friend class TCPEndpoint;
+class TCPTransport : public Transport, public _RemoteEndpoint::EndpointListener, public qcc::Thread {
+    friend class _TCPEndpoint;
 
   public:
     /**
@@ -135,7 +137,7 @@ class TCPTransport : public Transport, public RemoteEndpoint::EndpointListener, 
      *      - ER_OK if successful.
      *      - an error status otherwise.
      */
-    QStatus Connect(const char* connectSpec, const SessionOpts& opts, BusEndpoint** newep);
+    QStatus Connect(const char* connectSpec, const SessionOpts& opts, BusEndpoint& newep);
 
     /**
      * Disconnect from a specified AllJoyn/DBus address.
@@ -203,14 +205,15 @@ class TCPTransport : public Transport, public RemoteEndpoint::EndpointListener, 
     void DisableDiscovery(const char* namePrefix);
 
     /**
-     * Start advertising a well-known name with the given quality of service.
+     * Start advertising a well-known name with a given quality of service.
      *
      * @param advertiseName   Well-known name to add to list of advertised names.
+     * @param quietly         Advertise the name quietly
      * @return
      *      - ER_OK if successful.
      *      - an error status otherwise.
      */
-    QStatus EnableAdvertisement(const qcc::String& advertiseName);
+    QStatus EnableAdvertisement(const qcc::String& advertiseName, bool quietly);
 
     /**
      * Stop advertising a well-known name with a given quality of service.
@@ -274,7 +277,7 @@ class TCPTransport : public Transport, public RemoteEndpoint::EndpointListener, 
      *
      * @param endpoint   TCPEndpoint instance that has exited.
      */
-    void EndpointExit(RemoteEndpoint* endpoint);
+    void EndpointExit(RemoteEndpoint& endpoint);
 
     /**
      * Name of transport used in transport specs.
@@ -288,8 +291,8 @@ class TCPTransport : public Transport, public RemoteEndpoint::EndpointListener, 
     BusAttachment& m_bus;                                          /**< The message bus for this transport */
     bool m_stopping;                                               /**< True if Stop() has been called but endpoints still exist */
     TransportListener* m_listener;                                 /**< Registered TransportListener */
-    std::set<TCPEndpoint*> m_authList;                             /**< List of authenticating endpoints */
-    std::set<TCPEndpoint*> m_endpointList;                         /**< List of active endpoints */
+    std::set<TCPEndpoint> m_authList;                              /**< List of authenticating endpoints */
+    std::set<TCPEndpoint> m_endpointList;                          /**< List of active endpoints */
     std::set<Thread*> m_activeEndpointsThreadList;                 /**< List of threads starting up active endpoints */
     qcc::Mutex m_endpointListLock;                                 /**< Mutex that protects the endpoint and auth lists */
 
@@ -327,9 +330,9 @@ class TCPTransport : public Transport, public RemoteEndpoint::EndpointListener, 
       public:
         RequestOp m_requestOp;
         qcc::String m_requestParam;
+        bool m_requestParamOpt;
     };
 
-    std::queue<ListenRequest> m_listenRequests;                    /**< Queue of StartListen and StopListen requests */
     qcc::Mutex m_listenRequestsLock;                               /**< Mutex that protects m_listenRequests */
 
     /**
@@ -389,7 +392,7 @@ class TCPTransport : public Transport, public RemoteEndpoint::EndpointListener, 
      * @see StartListen
      * @see QueueStartListen
      */
-    void DoStartListen(qcc::String& listenSpec);
+    QStatus DoStartListen(qcc::String& listenSpec);
 
     /**
      * @internal
@@ -440,9 +443,9 @@ class TCPTransport : public Transport, public RemoteEndpoint::EndpointListener, 
      * @internal
      * @brief Authentication complete notificiation.
      *
-     * @param conn Pointer to the TCPEndpoint that completed authentication.
+     * @param conn Reference to the TCPEndpoint that completed authentication.
      */
-    void Authenticated(TCPEndpoint* conn);
+    void Authenticated(TCPEndpoint& conn);
 
     /**
      * @internal
@@ -516,6 +519,27 @@ class TCPTransport : public Transport, public RemoteEndpoint::EndpointListener, 
      * attacks from "abroad" and trust ourselves implicitly.
      */
     static const uint32_t ALLJOYN_MAX_COMPLETED_CONNECTIONS_TCP_DEFAULT = 50;
+
+    /**
+     * @brief The default value for the maximum number of untrusted clients
+     *
+     * This corresponds to the configuration item "max_untrusted_clients"
+     * To override this value, change the limit, "max_untrusted_clients".
+     *
+     * @warning This maximum is enforced on incoming connections from untrusted clients only.
+     * This is to limit the amount of resources being used by untrusted clients.
+     */
+    static const uint32_t ALLJOYN_MAX_UNTRUSTED_CLIENTS_DEFAULT = 0;
+
+    /**
+     * @brief The default value for the router advertisement prefix that untrusted thin clients
+     * will use for the discovery of the daemon.
+     *
+     * This corresponds to the configuration item "router_advertisement_prefix"
+     * To override this value, change the limit, "router_advertisement_prefix".
+     *
+     */
+    static const char* const ALLJOYN_DEFAULT_ROUTER_ADVERTISEMENT_PREFIX;
 
     /*
      * The Android Compatibility Test Suite (CTS) is used by Google to enforce a
@@ -607,10 +631,10 @@ class TCPTransport : public Transport, public RemoteEndpoint::EndpointListener, 
 
     void QueueEnableDiscovery(const char* namePrefix);
     void QueueDisableDiscovery(const char* namePrefix);
-    void QueueEnableAdvertisement(const qcc::String& advertiseName);
+    void QueueEnableAdvertisement(const qcc::String& advertiseName, bool quietly);
     void QueueDisableAdvertisement(const qcc::String& advertiseName);
 
-    void RunListenMachine(void);
+    void RunListenMachine(ListenRequest& listenRequest);
 
     void StartListenInstance(ListenRequest& listenRequest);
     void StopListenInstance(ListenRequest& listenRequest);
@@ -618,15 +642,26 @@ class TCPTransport : public Transport, public RemoteEndpoint::EndpointListener, 
     void DisableAdvertisementInstance(ListenRequest& listenRequest);
     void EnableDiscoveryInstance(ListenRequest& listenRequest);
     void DisableDiscoveryInstance(ListenRequest& listenRequest);
-
+    void UntrustedClientExit();
+    QStatus UntrustedClientStart();
     bool m_isAdvertising;
     bool m_isDiscovering;
     bool m_isListening;
     bool m_isNsEnabled;
+    bool m_reload;             /**< Flag used for synchronization of DoStopListen with the Run thread */
 
     uint16_t m_listenPort;     /**< If m_isListening, is the port on which we are listening */
 
     int32_t m_nsReleaseCount; /**< the number of times we have released the name service singleton */
+
+
+    /**< The router advertisement prefix set in the configuration file appended with the BusController's unique name */
+    qcc::String routerName;
+
+    int32_t m_maxUntrustedClients; /**< the maximum number of untrusted clients allowed at any point of time */
+
+    int32_t m_numUntrustedClients;      /**< Number of untrusted clients currently registered with the daemon */
+
 };
 
 } // namespace ajn

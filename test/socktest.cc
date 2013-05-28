@@ -41,7 +41,7 @@
 #include <alljoyn/AllJoynStd.h>
 #include <alljoyn/version.h>
 
-#include <Status.h>
+#include <alljoyn/Status.h>
 
 #define QCC_MODULE "ALLJOYN"
 
@@ -100,7 +100,7 @@ static const char ifcXML[] =
 class SockService : public BusObject {
   public:
 
-    SockService(BusAttachment& bus) : BusObject(bus, ::org::alljoyn::sock_test::Path)
+    SockService(BusAttachment& bus) : BusObject(::org::alljoyn::sock_test::Path)
     {
         const InterfaceDescription* ifc = bus.GetInterface(::org::alljoyn::sock_test::Interface);
         if (ifc) {
@@ -112,8 +112,9 @@ class SockService : public BusObject {
 
     void ObjectRegistered(void)
     {
+        assert(bus);
         BusObject::ObjectRegistered();
-        const ProxyBusObject& dbusObj = bus.GetDBusProxyObj();
+        const ProxyBusObject& dbusObj = bus->GetDBusProxyObj();
         MsgArg args[2];
         size_t numArgs = ArraySize(args);
         MsgArg::Set(args, numArgs, "su", ::org::alljoyn::sock_test::Service, 6);
@@ -246,7 +247,7 @@ Exit:
 
 int main(int argc, char** argv)
 {
-    qcc::SocketFd handles[2];
+    qcc::SocketFd handles[2] = { 0, 0 };
     QStatus status = ER_OK;
     BusAttachment bus("sock_test");
     bool client = false;
@@ -316,12 +317,7 @@ int main(int argc, char** argv)
 
     /* Get env vars */
     env = Environ::GetAppEnviron();
-#ifdef _WIN32
-    connectArgs = env->Find("BUS_ADDRESS", "tcp:addr=127.0.0.1,port=9956");
-#else
-    // qcc::String connectArgs = env->Find("BUS_ADDRESS", "unix:path=/var/run/dbus/system_bus_socket");
-    connectArgs = env->Find("BUS_ADDRESS", "unix:abstract=alljoyn");
-#endif
+    connectArgs = env->Find("BUS_ADDRESS");
 
     /* Start the msg bus */
     status = bus.Start();
@@ -332,9 +328,13 @@ int main(int argc, char** argv)
     gBus = &bus;
 
     /* Connect to the bus */
-    status = bus.Connect(connectArgs.c_str());
+    if (connectArgs.empty()) {
+        status = bus.Connect();
+    } else {
+        status = bus.Connect(connectArgs.c_str());
+    }
     if (status != ER_OK) {
-        QCC_LogError(status, ("BusAttachment::Connect(\"%s\") failed", connectArgs.c_str()));
+        QCC_LogError(status, ("BusAttachment::Connect(\"%s\") failed", bus.GetConnectSpec().c_str()));
         goto Exit;
     }
 
@@ -362,6 +362,7 @@ int main(int argc, char** argv)
                 status = remoteObj.MethodCall(::org::alljoyn::sock_test::Interface, "PutSock", &arg, 1, reply);
                 /* Don't need this handle anymore */
                 qcc::Close(handles[0]);
+                handles[0] = 0;
                 if (ER_OK == status) {
                     uint8_t buf[256];
                     size_t recvd;
@@ -382,6 +383,7 @@ int main(int argc, char** argv)
                     }
                     /* Don't need this handle anymore */
                     qcc::Close(handles[1]);
+                    handles[1] = 0;
                 } else {
                     QCC_LogError(status, ("PutSock failed"));
                 }
@@ -405,7 +407,12 @@ int main(int argc, char** argv)
     }
 
 Exit:
-
+    if (handles[0] != 0) {
+        qcc::Close(handles[0]);
+    }
+    if (handles[1] != 0) {
+        qcc::Close(handles[1]);
+    }
     printf("sock_test exiting with status %d (%s)\n", status, QCC_StatusText(status));
     return (int) status;
 }

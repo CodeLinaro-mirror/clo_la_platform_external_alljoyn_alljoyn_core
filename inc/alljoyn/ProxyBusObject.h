@@ -28,9 +28,10 @@
 #include <alljoyn/InterfaceDescription.h>
 #include <alljoyn/MessageReceiver.h>
 #include <alljoyn/MsgArg.h>
+#include <alljoyn/Message.h>
 #include <alljoyn/Session.h>
 
-#include <Status.h>
+#include <alljoyn/Status.h>
 
 namespace qcc {
 /** @internal Forward references */
@@ -116,6 +117,7 @@ class ProxyBusObject : public MessageReceiver {
 
     /**
      * Create a default (unusable) %ProxyBusObject.
+     *
      * This constructor exist only to support assignment.
      */
     ProxyBusObject();
@@ -127,6 +129,23 @@ class ProxyBusObject : public MessageReceiver {
      * interface is special-cased (per the DBus spec) and can always be called on any object. Nor
      * does it contain information about the child objects that the actual remote object might
      * contain.
+     *
+     * See also these sample file(s): @n
+     * simple/android/client/jni/Client_jni.cpp @n
+     * windows/PhotoChat/AllJoynBusLib/AllJoynConnection.cpp @n
+     *
+     * For Windows 8 see also these sample file(s): @n
+     * cpp/AllJoynStreaming/src/MediaSink.cc @n
+     * cpp/Basic/Basic_Client/BasicClient/MainPage.xaml.cpp @n
+     * cpp/Basic/Name_Change_Client/NameChangeClient/MainPage.xaml.cpp @n
+     * cpp/Secure/Secure/MainPage.xaml.cpp @n
+     * csharp/Basic/Basic_Client/BasicClient/MainPage.xaml.cs @n
+     * csharp/Basic/Name_Change_Client/NameChangeClient/MainPage.xaml.cs @n
+     * csharp/BusStress/BusStress/Common/StressOperation.cs @n
+     * csharp/Secure/Secure/Common/Client.cs @n
+     * javascript/Basic/Basic_Client/BasicClient/js/AlljoynObjects.js @n
+     * javascript/Basic/Name_Change_Client/NameChangeClient/js/AlljoynObjects.js @n
+     * javascript/Secure/Secure/js/Client.js @n
      *
      * To fill in this object with the interfaces and child object names that the actual remote
      * object describes in its introspection data, call IntrospectRemoteObject() or
@@ -161,6 +180,10 @@ class ProxyBusObject : public MessageReceiver {
     /**
      * Return the session Id for this object.
      *
+     * For Windows 8 see also these sample file(s): @n
+     * csharp/Sessions/Sessions/Common/SessionOperations.cs @n
+     * csharp/Sessions/Sessions/MainPage.xaml.cs @n
+     *
      * @return Session Id
      */
     SessionId GetSessionId(void) const { return sessionId; }
@@ -169,6 +192,9 @@ class ProxyBusObject : public MessageReceiver {
      * Query the remote object on the bus to determine the interfaces and
      * children that exist. Use this information to populate this proxy's
      * interfaces and children.
+     *
+     * See also these sample file(s): @n
+     * basic/nameChange_client.cc @n
      *
      * @param timeout   Timeout specified in milliseconds to wait for a reply
      *
@@ -182,6 +208,15 @@ class ProxyBusObject : public MessageReceiver {
      * Query the remote object on the bus to determine the interfaces and
      * children that exist. Use this information to populate this object's
      * interfaces and children.
+     *
+     * For Windows 8 see also these sample file(s): @n
+     * cpp/AllJoynStreaming/src/MediaSink.cc @n
+     * cpp/Basic/Basic_Client/BasicClient/MainPage.xaml.cpp @n
+     * cpp/Basic/Name_Change_Client/NameChangeClient/MainPage.xaml.cpp @n
+     * cpp/Secure/Secure/MainPage.xaml.cpp @n
+     * csharp/Basic/Basic_Client/BasicClient/MainPage.xaml.cs @n
+     * csharp/Basic/Name_Change_Client/NameChangeClient/MainPage.xaml.cs @n
+     * csharp/BusStress/BusStress/Common/StressOperation.cs @n
      *
      * This call executes asynchronously. When the introspection response
      * is received from the actual remote object, this ProxyBusObject will
@@ -255,6 +290,9 @@ class ProxyBusObject : public MessageReceiver {
     /**
      * Make an asynchronous request to get all properties from an interface on the remote object.
      *
+     * For Windows 8 see also these sample file(s): @n
+     * cpp/AllJoynStreaming/src/MediaSink.cc @n
+     *
      * @param iface     Name of interface to retrieve property from.
      * @param listener  Pointer to the object that will receive the callback.
      * @param callback  Method on listener that will be called.
@@ -274,6 +312,9 @@ class ProxyBusObject : public MessageReceiver {
     /**
      * Set a property on an interface on the remote object.
      *
+     * See also these sample file(s): @n
+     * basic/nameChange_client.cc @n
+     *
      * @param iface     Remote object's interface on which the property is defined.
      * @param property  The name of the property to set
      * @param value     The value to set
@@ -289,6 +330,10 @@ class ProxyBusObject : public MessageReceiver {
     /**
      * Make an asynchronous request to set a property on an interface on the remote object.
      * A callback function reports the success or failure of ther operation.
+     *
+     * For Windows 8 see also these sample file(s): @n
+     * cpp/Basic/Name_Change_Client/NameChangeClient/MainPage.xaml.cpp @n
+     * csharp/Basic/Name_Change_Client/NameChangeClient/MainPage.xaml.cs @n
      *
      * @param iface     Remote object's interface on which the property is defined.
      * @param property  The name of the property to set.
@@ -347,6 +392,9 @@ class ProxyBusObject : public MessageReceiver {
     /**
      * Helper function to sychronously set string property on the remote object from a C string.
      *
+     * See also these sample file(s): @n
+     * basic/nameChange_client.cc @n
+     *
      * @param iface     Remote object's interface on which the property is defined.
      * @param property  The name of the property to set
      * @param s         The string value to set
@@ -383,6 +431,9 @@ class ProxyBusObject : public MessageReceiver {
      * automatically inherit the "org.freedesktop.DBus.Peer" which provides the built-in "ping"
      * method, so this method always returns at least that one interface.
      *
+     * For Windows 8 see also these sample file(s): @n
+     * cpp/AllJoynStreaming/src/MediaSink.cc @n
+     *
      * @param ifaces     A pointer to an InterfaceDescription array to receive the interfaces. Can be NULL in
      *                   which case no interfaces are returned and the return value gives the number
      *                   of interface available.
@@ -397,6 +448,34 @@ class ProxyBusObject : public MessageReceiver {
      * Returns a pointer to an interface description. Returns NULL if the object does not implement
      * the requested interface.
      *
+     * See also these sample file(s): @n
+     * basic/basic_client.cc @n
+     * basic/basic_service.cc @n
+     * chat/android/jni/Chat_jni.cpp @n
+     * chat/linux/chat.cc @n
+     * secure/DeskTopSharedKSClient.cc @n
+     * secure/DeskTopSharedKSService.cc @n
+     * simple/android/service/jni/Service_jni.cpp @n
+     * windows/chat/ChatLib32/ChatClasses.cpp @n
+     * windows/Client/Client.cpp @n
+     * windows/PhotoChat/AllJoynBusLib/AllJoynConnection.cpp @n
+     * windows/Service/Service.cpp @n
+     *
+     * For Windows 8 see also these sample file(s): @n
+     * cpp/AllJoynStreaming/src/MediaCommon.cc @n
+     * cpp/Basic/Basic_Client/BasicClient/MainPage.xaml.cpp @n
+     * cpp/Basic/Basic_Service/BasicService/AllJoynObjects.cpp @n
+     * cpp/Basic/Signal_Consumer_Client/SignalConsumerClient/AllJoynObjects.cpp @n
+     * cpp/Basic/Signal_Service/SignalService/AllJoynObjects.cpp @n
+     * cpp/Chat/Chat/AllJoynObjects.cpp @n
+     * cpp/Secure/Secure/MainPage.xaml.cpp @n
+     * csharp/Basic/Basic_Client/BasicClient/MainPage.xaml.cs @n
+     * csharp/Basic/Signal_Consumer_Client/SignalConsumerClient/Common/SignalConsumerBusListener.cs @n
+     * csharp/BusStress/BusStress/Common/StressOperation.cs @n
+     * csharp/chat/chat/Common/ChatSessionObject.cs @n
+     * csharp/FileTransfer/Client/Common/FileTransferBusObject.cs @n
+     * csharp/Secure/Secure/Common/Client.cs @n
+     *
      * @param iface  The name of interface to get.
      *
      * @return
@@ -407,6 +486,9 @@ class ProxyBusObject : public MessageReceiver {
 
     /**
      * Tests if this object implements the requested interface.
+     *
+     * For Windows 8 see also these sample file(s): @n
+     * cpp/AllJoynStreaming/src/MediaSink.cc @n
      *
      * @param iface  The interface to check
      *
@@ -425,6 +507,38 @@ class ProxyBusObject : public MessageReceiver {
      * The interface added via this call must have been previously registered with the
      * Bus. (i.e. it must have come from a call to Bus::GetInterface()).
      *
+     * See also these sample file(s): @n
+     * basic/basic_client.cc @n
+     * basic/basic_service.cc @n
+     * basic/signalConsumer_client.cc @n
+     * basic/signal_service.cc @n
+     * chat/android/jni/Chat_jni.cpp @n
+     * chat/linux/chat.cc @n
+     * FileTransfer/FileTransferClient.cc @n
+     * FileTransfer/FileTransferService.cc @n
+     * secure/DeskTopSharedKSClient.cc @n
+     * secure/DeskTopSharedKSService.cc @n
+     * simple/android/client/jni/Client_jni.cpp @n
+     * windows/chat/ChatLib32/ChatClasses.cpp @n
+     * windows/Client/Client.cpp @n
+     * windows/PhotoChat/AllJoynBusLib/AllJoynConnection.cpp @n
+     * windows/Service/Service.cpp @n
+     *
+     * For Windows 8 see also these sample file(s): @n
+     * cpp/AllJoynStreaming/src/MediaSource.cc @n
+     * cpp/Basic/Basic_Service/BasicService/AllJoynObjects.cpp @n
+     * cpp/Basic/Signal_Service/SignalService/AllJoynObjects.cpp @n
+     * cpp/Chat/Chat/AllJoynObjects.cpp @n
+     * cpp/Secure/Secure/AllJoynObjects.cpp @n
+     * csharp/Basic/Basic_Service/BasicService/Common/BasicServiceBusObject.cs @n
+     * csharp/Basic/Signal_Service/SignalService/Common/SignalServiceBusObject.cs @n
+     * csharp/BusStress/BusStress/Common/ServiceBusObject.cs @n
+     * csharp/chat/chat/Common/ChatSessionObject.cs @n
+     * csharp/FileTransfer/Client/Common/FileTransferBusObject.cs @n
+     * csharp/Secure/Secure/Common/Client.cs @n
+     * csharp/Secure/Secure/Common/SecureBusObject.cs @n
+     * csharp/Sessions/Sessions/Common/MyBusObject.cs @n
+     *
      * @param iface    The interface to add to this object. Must come from Bus::GetInterface().
      * @return
      *      - #ER_OK if successful.
@@ -435,6 +549,9 @@ class ProxyBusObject : public MessageReceiver {
     /**
      * Add an existing interface to this object using the interface's name.
      *
+     * See also these sample file(s): @n
+     * simple/android/client/jni/Client_jni.cpp @n
+     *
      * @param name   Name of existing interface to add to this object.
      * @return
      *      - #ER_OK if successful.
@@ -444,6 +561,9 @@ class ProxyBusObject : public MessageReceiver {
 
     /**
      * Returns an array of ProxyBusObjects for the children of this %ProxyBusObject.
+     *
+     * For Windows 8 see also these sample file(s): @n
+     * cpp/AllJoynStreaming/src/MediaSink.cc @n
      *
      * @param children     A pointer to an %ProxyBusObject array to receive the children. Can be NULL in
      *                     which case no children are returned and the return value gives the number
@@ -558,6 +678,14 @@ class ProxyBusObject : public MessageReceiver {
     /**
      * Make a synchronous method call from this object
      *
+     * See also these sample file(s): @n
+     * basic/basic_client.cc @n
+     * chat/android/jni/Chat_jni.cpp @n
+     * secure/DeskTopSharedKSClient.cc @n
+     * simple/android/client/jni/Client_jni.cpp @n
+     * windows/Client/Client.cpp @n
+     * windows/PhotoChat/AllJoynBusLib/AllJoynBusLib.cpp @n
+     *
      * @param ifaceName    Name of interface.
      * @param methodName   Name of method.
      * @param args         The arguments for the method call (can be NULL)
@@ -614,7 +742,6 @@ class ProxyBusObject : public MessageReceiver {
      * flags == ALLJOYN_FLAG_NO_REPLY_EXPECTED. Because this call doesn't block it can be made from
      * within a signal handler.
      *
-     *
      * @param method       Method being invoked.
      * @param args         The arguments for the method call (can be NULL)
      * @param numArgs      The number of arguments
@@ -636,6 +763,13 @@ class ProxyBusObject : public MessageReceiver {
 
     /**
      * Make an asynchronous method call from this object
+     *
+     * For Windows 8 see also these sample file(s): @n
+     * cpp/AllJoynStreaming/src/MediaSink.cc @n
+     * cpp/Basic/Basic_Client/BasicClient/MainPage.xaml.cpp @n
+     * cpp/Secure/Secure/MainPage.xaml.cpp @n
+     * csharp/Basic/Basic_Client/BasicClient/MainPage.xaml.cs @n
+     * csharp/BusStress/BusStress/Common/StressOperation.cs @n
      *
      * @param method       Method being invoked.
      * @param receiver     The object to be called when the asych method call completes.
@@ -664,6 +798,12 @@ class ProxyBusObject : public MessageReceiver {
 
     /**
      * Make an asynchronous method call from this object
+     *
+     * See also these sample file(s): @n
+     * windows/Service/Service.cpp @n
+     *
+     * For Windows 8 see also these sample file(s): @n
+     * csharp/Secure/Secure/Common/Client.cs @n
      *
      * @param ifaceName    Name of interface for method.
      * @param methodName   Name of method.
@@ -820,7 +960,7 @@ class ProxyBusObject : public MessageReceiver {
      * Set the B2B endpoint to use for all communication with remote object.
      * This method is for internal use only.
      */
-    void SetB2BEndpoint(RemoteEndpoint* b2bEp);
+    void SetB2BEndpoint(RemoteEndpoint& b2bEp);
 
     /**
      * @internal
@@ -870,7 +1010,7 @@ class ProxyBusObject : public MessageReceiver {
     qcc::String serviceName;    /**< Remote destination */
     SessionId sessionId;        /**< Session to use for communicating with remote object */
     bool hasProperties;         /**< True if proxy object implements properties */
-    RemoteEndpoint* b2bEp;      /**< B2B endpoint to use or NULL to indicates normal sessionId based routing */
+    mutable RemoteEndpoint b2bEp;      /**< B2B endpoint to use or NULL to indicates normal sessionId based routing */
     mutable qcc::Mutex* lock;   /**< Lock that protects access to components member */
     bool isExiting;             /**< true iff ProxyBusObject is in the process of begin destroyed */
 };

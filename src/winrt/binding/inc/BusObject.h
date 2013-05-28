@@ -218,8 +218,8 @@ public ref class BusObject sealed {
     /// <param name="sessionId">A unique SessionId for this AllJoyn session instance</param>
     /// <param name="signal">Interface member of signal being emitted.</param>
     /// <param name="args">The arguments for the signal (can be NULL)</param>
-    /// <param name="timeToLive">If non-zero this specifies in milliseconds the useful lifetime for this
-    /// signal. If delivery of the signal is delayed beyond the timeToLive due to
+    /// <param name="timeToLive">If non-zero this specifies in milliseconds for non-sessionless signals and seconds for
+    /// sessionless signals the useful lifetime for this signal. If delivery of the signal is delayed beyond the timeToLive due to
     /// network congestion or other factors the signal may be discarded. There is
     /// no guarantee that expired signals will not still be delivered.</param>
     /// <param name="flags">Logical OR of the message flags for this signals. The following flags apply to signals:
@@ -237,6 +237,28 @@ public ref class BusObject sealed {
                 const Platform::Array<MsgArg ^> ^ args,
                 uint16_t timeToLive,
                 uint8_t flags);
+
+    /// <summary>
+    /// Remove sessionless message sent from this object from local daemon's store/forward cache.
+    /// /<summary>
+    /// <param name="serialNumber"> Serial number of previously sent sessionless signal. </param>
+    /// <exception cref="Platform::COMException">
+    /// HRESULT will contain the AllJoyn error status code for the error.
+    /// - #ER_OK if successful
+    /// - An error status otherwise
+    /// </exception>
+    void CancelSessionlessMessageBySN(uint32_t serialNumber);
+
+    /// <summary>
+    /// Remove sessionless message sent from this object from local daemon's store/forward cache.
+    /// /<summary>
+    /// <param name="msg"> Message to be remove. </param>
+    /// <exception cref="Platform::COMException">
+    /// HRESULT will contain the AllJoyn error status code for the error.
+    /// - #ER_OK if successful
+    /// - An error status otherwise
+    /// </exception>
+    void CancelSessionlessMessage(Message ^ msg);
 
     /// <summary>
     /// Add an interface to this object. If the interface has properties this will also add the
@@ -270,7 +292,7 @@ public ref class BusObject sealed {
     void AddMethodHandler(InterfaceMember ^ member, MessageReceiver ^ receiver);
 
     /// <summary>
-    /// Called when a bus request to read a property from this object.
+    /// Raised when a bus request to read a property from this object.
     /// </summary>
     event BusObjectGetHandler ^ Get
     {
@@ -280,7 +302,7 @@ public ref class BusObject sealed {
     }
 
     /// <summary>
-    /// Called when a bus attempts to write a property value to this object.
+    /// Raised when a bus attempts to write a property value to this object.
     /// </summary>
     event BusObjectSetHandler ^ Set
     {
@@ -290,7 +312,7 @@ public ref class BusObject sealed {
     }
 
     /// <summary>
-    /// Called when a bus requests a description of the object in the D-Bus introspection XML format.
+    /// Raised when a bus requests a description of the object in the D-Bus introspection XML format.
     /// </summary>
     event BusObjectGenerateIntrospectionHandler ^ GenerateIntrospection
     {
@@ -300,7 +322,7 @@ public ref class BusObject sealed {
     }
 
     /// <summary>
-    /// Called when the object has been successfully registered.
+    /// Raised when the object has been successfully registered.
     /// </summary>
     event BusObjectObjectRegisteredHandler ^ ObjectRegistered
     {
@@ -310,7 +332,7 @@ public ref class BusObject sealed {
     }
 
     /// <summary>
-    /// Called when the object has been successfully unregistered
+    /// Raised when the object has been successfully unregistered
     /// </summary>
     event BusObjectObjectUnregisteredHandler ^ ObjectUnregistered
     {
@@ -320,7 +342,7 @@ public ref class BusObject sealed {
     }
 
     /// <summary>
-    /// Called when a bus attempts to read all properties on an interface.
+    /// Raised when a bus attempts to read all properties on an interface.
     /// </summary>
     event BusObjectGetAllPropsHandler ^ GetAllProps
     {
@@ -330,7 +352,7 @@ public ref class BusObject sealed {
     }
 
     /// <summary>
-    /// Fired when a bus attempts to read the object's introspection data.
+    /// Raised when a bus attempts to read the object's introspection data.
     /// </summary>
     event BusObjectIntrospectHandler ^ Introspect
     {
@@ -339,7 +361,7 @@ public ref class BusObject sealed {
         void raise(InterfaceMember ^ member, Message ^ msg);
     }
 
-    /// <summary>Return the BussAttachment for the object</summary>
+    /// <summary>Return the BusAttachment for the object</summary>
     property BusAttachment ^ Bus
     {
         BusAttachment ^ get();

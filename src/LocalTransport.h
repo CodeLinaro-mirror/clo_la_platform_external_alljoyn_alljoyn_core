@@ -40,7 +40,7 @@
 #include <alljoyn/MessageReceiver.h>
 #include <alljoyn/ProxyBusObject.h>
 
-#include <Status.h>
+#include <alljoyn/Status.h>
 
 #include "BusEndpoint.h"
 #include "CompressionRules.h"
@@ -55,35 +55,45 @@ namespace ajn {
 class BusAttachment;
 class AllJoynPeerObj;
 
+class _LocalEndpoint;
+
+/**
+ * Managed object type that wraps a local endpoint
+ */
+typedef qcc::ManagedObj<_LocalEndpoint> LocalEndpoint;
 
 /**
  * %LocalEndpoint represents an endpoint connection to DBus/AllJoyn server
  */
-class LocalEndpoint : public BusEndpoint, public qcc::AlarmListener, public MessageReceiver {
+class _LocalEndpoint : public _BusEndpoint, public qcc::AlarmListener, public MessageReceiver {
 
-    friend class TCPTransport;
     friend class LocalTransport;
-    friend class UnixTransport;
     friend class BusObject;
 
   public:
 
     /**
+     * Default constructor initializes an invalid endpoint. This allows for the declaration of uninitialized LocalEndpoint variables.
+     */
+    _LocalEndpoint() : dispatcher(NULL), deferredCallbacks(NULL), bus(NULL), replyTimer("replyTimer", true) { }
+
+    /**
      * Constructor
      *
      * @param bus          Bus associated with endpoint.
+     * @param concurrency  The maximum number of concurrent method and signal handlers locally executing.
      */
-    LocalEndpoint(BusAttachment& bus);
+    _LocalEndpoint(BusAttachment& bus, uint32_t concurrency);
 
     /**
      * Destructor.
      */
-    ~LocalEndpoint();
+    ~_LocalEndpoint();
 
     /**
      * Get the bus attachment for this endpoint
      */
-    BusAttachment& GetBus() { return bus; }
+    BusAttachment& GetBus() { return *bus; }
 
     /**
      * Start endpoint.
@@ -344,51 +354,29 @@ class LocalEndpoint : public BusEndpoint, public qcc::AlarmListener, public Mess
     bool AllowRemoteMessages() { return true; }
 
     /**
-     * Get the method dispatcher
+     * Set reentrancy on the dispatcher
      */
-    qcc::Timer& GetDispatcher() { return dispatcher; }
+    void EnableReentrancy();
 
-    /** Internal utility method needed (only) by PermissionMsg */
-    void SendErrMessage(Message& message, qcc::String errStr, qcc::String description);
-
-    /** Internal utility function needed (only) by PermissionMgr */
-    void DoCallMethodHandler(const MethodTable::Entry* entry, Message& message)
-    {
-        entry->object->CallMethodHandler(entry->handler, entry->member, message, entry->context);
-    }
+    /**
+     * Check the calling thread is making an illegal reentrant call.
+     */
+    bool IsReentrantCall();
 
   private:
 
-    /** Signal/Method dispatcher */
-    class Dispatcher : public qcc::Timer, public qcc::AlarmListener {
-      public:
-        Dispatcher(LocalEndpoint* ep);
-
-        QStatus DispatchMessage(Message& msg);
-
-        void AlarmTriggered(const qcc::Alarm& alarm, QStatus reason);
-
-      private:
-        LocalEndpoint* endpoint;
-    };
-
-    Dispatcher dispatcher;
+    /**
+     * Signal/Method dispatcher
+     */
+    class Dispatcher;
+    Dispatcher* dispatcher;
 
     /**
      * Performs operations that were deferred until the bus is connected such
      * as object registration callbacks
      */
-    class DeferredCallbacks : public qcc::AlarmListener {
-      public:
-        DeferredCallbacks(LocalEndpoint* ep) : endpoint(ep) { }
-
-        void AlarmTriggered(const qcc::Alarm& alarm, QStatus reason);
-
-      private:
-        LocalEndpoint* endpoint;
-    };
-
-    DeferredCallbacks deferredCallbacks;
+    class DeferredCallbacks;
+    DeferredCallbacks* deferredCallbacks;
 
     /**
      * PushMessage worker.
@@ -398,12 +386,12 @@ class LocalEndpoint : public BusEndpoint, public qcc::AlarmListener, public Mess
     /**
      * Assignment operator is private - LocalEndpoints cannot be assigned.
      */
-    LocalEndpoint& operator=(const LocalEndpoint& other);
+    _LocalEndpoint& operator=(const _LocalEndpoint& other);
 
     /**
      * Copy constructor is private - LocalEndpoints cannot be copied.
      */
-    LocalEndpoint(const LocalEndpoint& other);
+    _LocalEndpoint(const _LocalEndpoint& other);
 
     /**
      * Type definition for a method call reply context
@@ -436,7 +424,7 @@ class LocalEndpoint : public BusEndpoint, public qcc::AlarmListener, public Mess
     /**
      * Registered LocalObjects
      */
-    STL_NAMESPACE_PREFIX::unordered_map<const char*, BusObject*, Hash, PathEq> localObjects;
+    std::unordered_map<const char*, BusObject*, Hash, PathEq> localObjects;
 
     /**
      * List of contexts for method call replies.
@@ -444,13 +432,15 @@ class LocalEndpoint : public BusEndpoint, public qcc::AlarmListener, public Mess
     std::map<uint32_t, ReplyContext*> replyMap;
 
     bool running;                      /**< Is the local endpoint up and running */
+    bool isRegistered;                 /**< true iff endpoint has been registered with router */
     MethodTable methodTable;           /**< Hash table of BusObject methods */
     SignalTable signalTable;           /**< Hash table of BusObject signal handlers */
-    BusAttachment& bus;                /**< Message bus */
+    BusAttachment* bus;                /**< Message bus */
     qcc::Mutex objectsLock;            /**< Mutex protecting Objects hash table */
     qcc::Mutex replyMapLock;           /**< Mutex protecting reply contexts */
     qcc::GUID128 guid;                 /**< GUID to uniquely identify a local endpoint */
     qcc::String uniqueName;            /**< Unique name for endpoint */
+    qcc::Timer replyTimer;             /**< Timer used to timeout method calls */
 
     std::vector<BusObject*> defaultObjects;  /**< Auto-generated, heap allocated parent objects */
 
@@ -521,10 +511,11 @@ class LocalTransport : public Transport {
     /**
      *  Constructor
      *
-     * @param bus     The bus
+     * @param bus               The bus
+     * @param concurrency       The maximum number of concurrent method and signal handlers locally executing.
      *
      */
-    LocalTransport(BusAttachment& bus) : localEndpoint(bus), isStoppedEvent() { isStoppedEvent.SetEvent(); }
+    LocalTransport(BusAttachment& bus, uint32_t concurrency) : localEndpoint(bus, concurrency), isStoppedEvent() { isStoppedEvent.SetEvent(); }
 
     /**
      * Destructor
@@ -585,7 +576,7 @@ class LocalTransport : public Transport {
      * @param newep           [OUT] Endpoint created as a result of successful connect.
      * @return  ER_NOT_IMPLEMENTED.
      */
-    QStatus Connect(const char* connectSpec, const SessionOpts& opts, BusEndpoint** newep) { return ER_NOT_IMPLEMENTED; }
+    QStatus Connect(const char* connectSpec, const SessionOpts& opts, BusEndpoint& newep) { return ER_NOT_IMPLEMENTED; }
 
     /**
      * Disconnect a local endpoint. (Not used for local transports)
@@ -621,7 +612,7 @@ class LocalTransport : public Transport {
      */
     QStatus RegisterBusObject(BusObject& obj)
     {
-        return localEndpoint.RegisterBusObject(obj);
+        return localEndpoint->RegisterBusObject(obj);
     }
 
     /**
@@ -631,7 +622,7 @@ class LocalTransport : public Transport {
      */
     void UnregisterBusObject(BusObject& object)
     {
-        return localEndpoint.UnregisterBusObject(object);
+        return localEndpoint->UnregisterBusObject(object);
     }
 
     /**
@@ -639,7 +630,7 @@ class LocalTransport : public Transport {
      *
      * @return  Local endpoint
      */
-    LocalEndpoint& GetLocalEndpoint() { return localEndpoint; }
+    LocalEndpoint GetLocalEndpoint() { return localEndpoint; }
 
     /**
      * Set a listener for transport related events.
@@ -665,7 +656,7 @@ class LocalTransport : public Transport {
      *
      * @param advertiseName   Well-known name to add to list of advertised names.
      */
-    QStatus EnableAdvertisement(const qcc::String& advertiseName) { return ER_FAIL; }
+    QStatus EnableAdvertisement(const qcc::String& advertiseName, bool quietly) { return ER_FAIL; }
 
     /**
      * Stop advertising a well-known name with a given quality of service.

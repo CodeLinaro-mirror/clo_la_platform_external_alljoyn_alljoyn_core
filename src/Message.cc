@@ -310,7 +310,11 @@ _Message::_Message(BusAttachment& bus) :
     ttl(0),
     handles(NULL),
     numHandles(0),
-    encrypt(false)
+    encrypt(false),
+    readState(MESSAGE_NEW),
+    countRead(0),
+    writeState(MESSAGE_NEW),
+    countWrite(0)
 {
     msgHeader.msgType = MESSAGE_INVALID;
     msgHeader.endian = myEndian;
@@ -339,6 +343,10 @@ _Message::_Message(const _Message& other) :
     rcvEndpointName(other.rcvEndpointName),
     numHandles(other.numHandles),
     encrypt(other.encrypt),
+    readState(other.readState),
+    countRead(other.countRead),
+    writeState(other.writeState),
+    countWrite(other.countWrite),
     hdrFields(other.hdrFields)
 {
     if (bufSize > 0) {
@@ -450,14 +458,17 @@ bool _Message::IsExpired(uint32_t* tillExpireMS) const
 
     /* If the mssage has a TTL check if it has expired */
     if (ttl) {
+        /* Sessionless signals TTL field is in seconds rather than ms */
+        uint32_t ttlVal = (msgHeader.flags & ALLJOYN_FLAG_SESSIONLESS) ? ttl * 1000 : ttl;
+
         /* timestamp can be larger than 'now' due to clock drift adjustment */
         uint32_t now = GetTimestamp();
         uint32_t elapsed = (now > timestamp) ? now - timestamp : 0;
-        if (ttl > elapsed) {
-            expires = ttl - elapsed;
+        if (ttlVal > elapsed) {
+            expires = ttlVal - elapsed;
             QCC_DbgHLPrintf(("Message expires in %d milliseconds", expires));
         } else {
-            QCC_DbgHLPrintf(("Message expired %u milliseconds ago", elapsed - ttl));
+            QCC_DbgHLPrintf(("Message expired %u milliseconds ago", elapsed - ttlVal));
             expires = 0;
         }
     } else {

@@ -5,7 +5,7 @@
  */
 
 /******************************************************************************
- * Copyright 2009-2012, Qualcomm Innovation Center, Inc.
+ * Copyright 2009-2013, Qualcomm Innovation Center, Inc.
  *
  *    Licensed under the Apache License, Version 2.0 (the "License");
  *    you may not use this file except in compliance with the License.
@@ -48,7 +48,7 @@
 #include "BusInternal.h"
 #include "XmlHelper.h"
 
-#include <Status.h>
+#include <alljoyn/Status.h>
 
 #define QCC_MODULE "ALLJOYN"
 
@@ -449,7 +449,7 @@ ProxyBusObject* ProxyBusObject::GetChild(const char* inPath)
     lock->Lock(MUTEX_CONTEXT);
     while (idx != qcc::String::npos) {
         size_t end = inPathStr.find_first_of('/', idx);
-        qcc::String item = inPathStr.substr(0, (qcc::String::npos == end) ? end : end - 1);
+        qcc::String item = inPathStr.substr(0, end);
         vector<_ProxyBusObject>& ch = cur->components->children;
         vector<_ProxyBusObject>::iterator it = ch.begin();
         while (it != ch.end()) {
@@ -489,7 +489,7 @@ void* ProxyBusObject::GetManagedChild(const char* inPath)
     lock->Lock(MUTEX_CONTEXT);
     while (idx != qcc::String::npos) {
         size_t end = inPathStr.find_first_of('/', idx);
-        qcc::String item = inPathStr.substr(0, (qcc::String::npos == end) ? end : end - 1);
+        qcc::String item = inPathStr.substr(0, end);
         vector<_ProxyBusObject>& ch = cur->components->children;
         vector<_ProxyBusObject>::iterator it = ch.begin();
         while (it != ch.end()) {
@@ -531,7 +531,7 @@ QStatus ProxyBusObject::AddChild(const ProxyBusObject& child)
     lock->Lock(MUTEX_CONTEXT);
     while (idx != qcc::String::npos) {
         size_t end = childPath.find_first_of('/', idx);
-        qcc::String item = childPath.substr(0, (qcc::String::npos == end) ? end : end - 1);
+        qcc::String item = childPath.substr(0, end);
         vector<_ProxyBusObject>& ch = cur->components->children;
         vector<_ProxyBusObject>::iterator it = ch.begin();
         while (it != ch.end()) {
@@ -581,7 +581,7 @@ QStatus ProxyBusObject::RemoveChild(const char* inPath)
     lock->Lock(MUTEX_CONTEXT);
     while (idx != qcc::String::npos) {
         size_t end = childPath.find_first_of('/', idx);
-        qcc::String item = childPath.substr(0, (qcc::String::npos == end) ? end : end - 1);
+        qcc::String item = childPath.substr(0, end);
         vector<_ProxyBusObject>& ch = cur->components->children;
         vector<_ProxyBusObject>::iterator it = ch.begin();
         while (it != ch.end()) {
@@ -624,8 +624,13 @@ QStatus ProxyBusObject::MethodCallAsync(const InterfaceDescription::Member& meth
 
     QStatus status;
     Message msg(*bus);
-    LocalEndpoint& localEndpoint = bus->GetInternal().GetLocalEndpoint();
-
+    LocalEndpoint localEndpoint = bus->GetInternal().GetLocalEndpoint();
+    if (!localEndpoint->IsValid()) {
+        return ER_BUS_ENDPOINT_CLOSING;
+    }
+    /*
+     * This object must implement the interface for this method
+     */
     if (!ImplementsInterface(method.iface->GetName())) {
         status = ER_BUS_OBJECT_NO_SUCH_INTERFACE;
         QCC_LogError(status, ("Object %s does not implement %s", path.c_str(), method.iface->GetName()));
@@ -646,16 +651,17 @@ QStatus ProxyBusObject::MethodCallAsync(const InterfaceDescription::Member& meth
     status = msg->CallMsg(method.signature, serviceName, sessionId, path, method.iface->GetName(), method.name, args, numArgs, flags);
     if (status == ER_OK) {
         if (!(flags & ALLJOYN_FLAG_NO_REPLY_EXPECTED)) {
-            status = localEndpoint.RegisterReplyHandler(receiver, replyHandler, method, msg, context, timeout);
+            status = localEndpoint->RegisterReplyHandler(receiver, replyHandler, method, msg, context, timeout);
         }
         if (status == ER_OK) {
-            if (b2bEp) {
+            if (b2bEp->IsValid()) {
                 status = b2bEp->PushMessage(msg);
             } else {
-                status = bus->GetInternal().GetRouter().PushMessage(msg, localEndpoint);
+                BusEndpoint busEndpoint = BusEndpoint::cast(localEndpoint);
+                status = bus->GetInternal().GetRouter().PushMessage(msg, busEndpoint);
             }
             if (status != ER_OK) {
-                bool unregistered = localEndpoint.UnregisterReplyHandler(msg);
+                bool unregistered = localEndpoint->UnregisterReplyHandler(msg);
                 if (!unregistered) {
                     /*
                      * Unregister failed, so the reply handler must have already been called.
@@ -716,17 +722,21 @@ QStatus ProxyBusObject::MethodCall(const InterfaceDescription::Member& method,
 {
     QStatus status;
     Message msg(*bus);
-    LocalEndpoint& localEndpoint = bus->GetInternal().GetLocalEndpoint();
-
+    LocalEndpoint localEndpoint = bus->GetInternal().GetLocalEndpoint();
+    if (!localEndpoint->IsValid()) {
+        return ER_BUS_ENDPOINT_CLOSING;
+    }
     /*
      * if we're being called from the LocalEndpoint (callback) thread, do not allow
      * blocking calls unless BusAttachment::EnableConcurrentCallbacks has been called first
      */
-    if (localEndpoint.GetDispatcher().ThreadHoldsLock()) {
+    if (localEndpoint->IsReentrantCall()) {
         status = ER_BUS_BLOCKING_CALL_NOT_ALLOWED;
         goto MethodCallExit;
     }
-
+    /*
+     * This object must implement the interface for this method
+     */
     if (!ImplementsInterface(method.iface->GetName())) {
         status = ER_BUS_OBJECT_NO_SUCH_INTERFACE;
         QCC_LogError(status, ("Object %s does not implement %s", path.c_str(), method.iface->GetName()));
@@ -750,10 +760,11 @@ QStatus ProxyBusObject::MethodCall(const InterfaceDescription::Member& method,
         /*
          * Push the message to the router and we are done
          */
-        if (b2bEp) {
+        if (b2bEp->IsValid()) {
             status = b2bEp->PushMessage(msg);
         } else {
-            status = bus->GetInternal().GetRouter().PushMessage(msg, localEndpoint);
+            BusEndpoint busEndpoint = BusEndpoint::cast(localEndpoint);
+            status = bus->GetInternal().GetRouter().PushMessage(msg, busEndpoint);
         }
     } else {
         ManagedObj<SyncReplyContext> ctxt(*bus);
@@ -762,21 +773,23 @@ QStatus ProxyBusObject::MethodCall(const InterfaceDescription::Member& method,
          * reply handler to be called.
          */
         ManagedObj<SyncReplyContext>* heapCtx = new ManagedObj<SyncReplyContext>(ctxt);
-        status = localEndpoint.RegisterReplyHandler(const_cast<MessageReceiver*>(static_cast<const MessageReceiver* const>(this)),
-                                                    static_cast<MessageReceiver::ReplyHandler>(&ProxyBusObject::SyncReplyHandler),
-                                                    method,
-                                                    msg,
-                                                    heapCtx,
-                                                    timeout);
+        status = localEndpoint->RegisterReplyHandler(const_cast<MessageReceiver*>(static_cast<const MessageReceiver* const>(this)),
+                                                     static_cast<MessageReceiver::ReplyHandler>(&ProxyBusObject::SyncReplyHandler),
+                                                     method,
+                                                     msg,
+                                                     heapCtx,
+                                                     timeout);
         if (status == ER_OK) {
-            if (b2bEp) {
+            if (b2bEp->IsValid()) {
                 status = b2bEp->PushMessage(msg);
             } else {
-                status = bus->GetInternal().GetRouter().PushMessage(msg, localEndpoint);
+                BusEndpoint busEndpoint = BusEndpoint::cast(localEndpoint);
+                status = bus->GetInternal().GetRouter().PushMessage(msg, busEndpoint);
             }
         } else {
             delete heapCtx;
             heapCtx = NULL;
+            goto MethodCallExit;
         }
 
         Thread* thisThread = Thread::GetThread();
@@ -785,13 +798,20 @@ QStatus ProxyBusObject::MethodCall(const InterfaceDescription::Member& method,
             if (!isExiting) {
                 components->waitingThreads.push_back(thisThread);
                 lock->Unlock(MUTEX_CONTEXT);
-                status = Event::Wait(ctxt->event, timeout);
+                /* In case of a timeout, the SyncReplyHandler will be called by the
+                 * LocalEndpoint replyTimer. So wait forever to be signalled by the
+                 * SyncReplyHandler or ProxyBusObject::DestructComponents(in case the
+                 * ProxyBusObject is being destroyed) or this thread is stopped.
+                 */
+                status = Event::Wait(ctxt->event);
                 lock->Lock(MUTEX_CONTEXT);
 
                 std::vector<Thread*>::iterator it = std::find(components->waitingThreads.begin(), components->waitingThreads.end(), thisThread);
                 if (it != components->waitingThreads.end()) {
                     components->waitingThreads.erase(it);
                 }
+            } else {
+                status = ER_BUS_STOPPING;
             }
             lock->Unlock(MUTEX_CONTEXT);
         }
@@ -804,7 +824,7 @@ QStatus ProxyBusObject::MethodCall(const InterfaceDescription::Member& method,
              * can't know whether this object still exists.
              */
             status = ER_BUS_METHOD_CALL_ABORTED;
-        } else if (localEndpoint.UnregisterReplyHandler(msg)) {
+        } else if (localEndpoint->UnregisterReplyHandler(msg)) {
             /*
              * The handler was deregistered so we need to delete the context here.
              */
@@ -819,6 +839,8 @@ MethodCallExit:
     if (status == ER_OK) {
         if (replyMsg->GetType() == MESSAGE_ERROR) {
             status = ER_BUS_REPLY_IS_ERROR_MESSAGE;
+        } else if (replyMsg->GetType() == MESSAGE_INVALID) {
+            status = ER_FAIL;
         }
     } else {
         replyMsg->ErrorMsg(status, 0);
@@ -868,11 +890,16 @@ QStatus ProxyBusObject::SecureConnection(bool forceAuth)
     if (!bus->IsPeerSecurityEnabled()) {
         return ER_BUS_SECURITY_NOT_ENABLED;
     }
-    AllJoynPeerObj* peerObj =  bus->GetInternal().GetLocalEndpoint().GetPeerObj();
-    if (forceAuth) {
-        peerObj->ForceAuthentication(serviceName);
+    LocalEndpoint localEndpoint = bus->GetInternal().GetLocalEndpoint();
+    if (!localEndpoint->IsValid()) {
+        return ER_BUS_ENDPOINT_CLOSING;
+    } else {
+        AllJoynPeerObj* peerObj = localEndpoint->GetPeerObj();
+        if (forceAuth) {
+            peerObj->ForceAuthentication(serviceName);
+        }
+        return peerObj->AuthenticatePeer(MESSAGE_METHOD_CALL, serviceName);
     }
-    return peerObj->AuthenticatePeer(MESSAGE_METHOD_CALL, serviceName);
 }
 
 QStatus ProxyBusObject::SecureConnectionAsync(bool forceAuth)
@@ -880,11 +907,16 @@ QStatus ProxyBusObject::SecureConnectionAsync(bool forceAuth)
     if (!bus->IsPeerSecurityEnabled()) {
         return ER_BUS_SECURITY_NOT_ENABLED;
     }
-    AllJoynPeerObj* peerObj =  bus->GetInternal().GetLocalEndpoint().GetPeerObj();
-    if (forceAuth) {
-        peerObj->ForceAuthentication(serviceName);
+    LocalEndpoint localEndpoint = bus->GetInternal().GetLocalEndpoint();
+    if (!localEndpoint->IsValid()) {
+        return ER_BUS_ENDPOINT_CLOSING;
+    } else {
+        AllJoynPeerObj* peerObj =  localEndpoint->GetPeerObj();
+        if (forceAuth) {
+            peerObj->ForceAuthentication(serviceName);
+        }
+        return peerObj->AuthenticatePeerAsync(serviceName);
     }
-    return peerObj->AuthenticatePeerAsync(serviceName);
 }
 
 QStatus ProxyBusObject::IntrospectRemoteObject(uint32_t timeout)
@@ -1025,7 +1057,6 @@ ProxyBusObject::ProxyBusObject(BusAttachment& bus, const char* service, const ch
     serviceName(service),
     sessionId(sessionId),
     hasProperties(false),
-    b2bEp(NULL),
     lock(new Mutex),
     isExiting(false)
 {
@@ -1038,7 +1069,6 @@ ProxyBusObject::ProxyBusObject() :
     components(NULL),
     sessionId(0),
     hasProperties(false),
-    b2bEp(NULL),
     lock(NULL),
     isExiting(false)
 {
@@ -1086,7 +1116,7 @@ ProxyBusObject& ProxyBusObject::operator=(const ProxyBusObject& other)
     return *this;
 }
 
-void ProxyBusObject::SetB2BEndpoint(RemoteEndpoint* b2bEp)
+void ProxyBusObject::SetB2BEndpoint(RemoteEndpoint& b2bEp)
 {
     this->b2bEp = b2bEp;
 }

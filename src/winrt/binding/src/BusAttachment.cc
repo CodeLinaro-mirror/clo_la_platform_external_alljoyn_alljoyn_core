@@ -66,16 +66,9 @@ BusAttachment::BusAttachment(Platform::String ^ applicationName, bool allowRemot
             status = ER_OUT_OF_MEMORY;
             break;
         }
-        // Create the unmanaged internal class
-        _BusAttachment* ba = new _BusAttachment(strApplicationName.c_str(), allowRemoteMessages, concurrency);
-        // Check for failed allocation
-        if (NULL == ba) {
-            status = ER_OUT_OF_MEMORY;
-            break;
-        }
-        // Create the managed version
-        _mBusAttachment = new qcc::ManagedObj<_BusAttachment>(ba);
-        // Check for failed allocation
+        // Create the managed version of BusAttachment
+        const char* name = strApplicationName.c_str();
+        _mBusAttachment = new qcc::ManagedObj<_BusAttachment>(name, allowRemoteMessages, concurrency);
         if (NULL == _mBusAttachment) {
             status = ER_OUT_OF_MEMORY;
             break;
@@ -1172,6 +1165,29 @@ void BusAttachment::FindAdvertisedName(Platform::String ^ namePrefix)
     }
 }
 
+void BusAttachment::FindAdvertisedNameByTransport(Platform::String ^ namePrefix, TransportMaskType transports)
+{
+    ::QStatus status = ER_OK;
+
+    while (true) {
+        // Convert namePrefix to qcc::String
+        qcc::String strNamePrefix = PlatformToMultibyteString(namePrefix);
+        // Check for failed conversion
+        if (nullptr != namePrefix && strNamePrefix.empty()) {
+            status = ER_OUT_OF_MEMORY;
+            break;
+        }
+        // Call the real API
+        status = _busAttachment->FindAdvertisedNameByTransport(strNamePrefix.c_str(), (int)transports);
+        break;
+    }
+
+    // Bubble up any QStatus error as exception
+    if (ER_OK != status) {
+        QCC_THROW_EXCEPTION(status);
+    }
+}
+
 void BusAttachment::CancelFindAdvertisedName(Platform::String ^ namePrefix)
 {
     ::QStatus status = ER_OK;
@@ -1186,6 +1202,29 @@ void BusAttachment::CancelFindAdvertisedName(Platform::String ^ namePrefix)
         }
         // Call the real API
         status = _busAttachment->CancelFindAdvertisedName(strNamePrefix.c_str());
+        break;
+    }
+
+    // Bubble up any QStatus error as exception
+    if (ER_OK != status) {
+        QCC_THROW_EXCEPTION(status);
+    }
+}
+
+void BusAttachment::CancelFindAdvertisedNameByTransport(Platform::String ^ namePrefix, TransportMaskType transports)
+{
+    ::QStatus status = ER_OK;
+
+    while (true) {
+        // Convert namePrefix to qcc::String
+        qcc::String strNamePrefix = PlatformToMultibyteString(namePrefix);
+        // Check for invalid conversion
+        if (nullptr != namePrefix && strNamePrefix.empty()) {
+            status = ER_OUT_OF_MEMORY;
+            break;
+        }
+        // Call the real API
+        status = _busAttachment->CancelFindAdvertisedNameByTransport(strNamePrefix.c_str(), (int)transports);
         break;
     }
 
@@ -1552,6 +1591,24 @@ bool BusAttachment::IsSameBusAttachment(BusAttachment ^ other)
     }
     // Is same value?
     return &(**_mBusAttachment) == &(**other->_mBusAttachment);
+}
+
+void BusAttachment::OnAppSuspend()
+{
+    ::QStatus status = _busAttachment->OnAppSuspend();
+    // Bubble up any QStatus error as exception
+    if (ER_OK != status) {
+        QCC_THROW_EXCEPTION(status);
+    }
+}
+
+void BusAttachment::OnAppResume()
+{
+    ::QStatus status = _busAttachment->OnAppResume();
+    // Bubble up any QStatus error as exception
+    if (ER_OK != status) {
+        QCC_THROW_EXCEPTION(status);
+    }
 }
 
 ProxyBusObject ^ BusAttachment::DBusProxyBusObject::get()

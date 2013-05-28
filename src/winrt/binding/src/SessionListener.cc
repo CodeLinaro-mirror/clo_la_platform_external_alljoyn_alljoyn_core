@@ -23,7 +23,7 @@
 #include <ObjectReference.h>
 #include <AllJoynException.h>
 #include <BusAttachment.h>
-#include <Status.h>
+#include <alljoyn/Status.h>
 
 namespace AllJoyn {
 
@@ -37,15 +37,8 @@ SessionListener::SessionListener(BusAttachment ^ bus)
             status = ER_BAD_ARG_1;
             break;
         }
-        // Create _SessionListener
-        _SessionListener* sl = new _SessionListener(bus);
-        // Check for allocation error
-        if (NULL == sl) {
-            status = ER_OUT_OF_MEMORY;
-            break;
-        }
-        // Attach sl to managed _SessionListener
-        _mListener = new qcc::ManagedObj<_SessionListener>(sl);
+        // Create sl to managed _SessionListener
+        _mListener = new qcc::ManagedObj<_SessionListener>(bus);
         // Check for allocation error
         if (NULL == _mListener) {
             status = ER_OUT_OF_MEMORY;

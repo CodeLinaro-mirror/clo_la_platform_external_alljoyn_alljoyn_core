@@ -40,13 +40,18 @@ if env['OS'] != 'win8':
         env.Program('compression',   ['compression.cc']),
         env.Program('rawclient',     ['rawclient.cc']),
         env.Program('rawservice',    ['rawservice.cc']),
-        env.Program('sessions',      ['sessions.cc'])
+        env.Program('sessions',      ['sessions.cc']),
+        env.Program('ledctrl',       ['ledctrl.cc'])
         ]
 
     if env['OS'] == 'linux' or env['OS'] == 'android':
         progs.extend(env.Program('mc-rcv',     ['mc-rcv.cc']))
         progs.extend(env.Program('mc-snd',     ['mc-snd.cc']))
         progs.extend(env.Program('bluetoothd-crasher',     ['bluetoothd-crasher.cc']))
+
+    if env['OS'] == 'win7':
+        progs.extend(env.Program('mouseclient', ['mouseclient.cc']))
+        progs.extend(env.Program('litegen',     ['litegen.cc']))
 
     Return('progs')
     

@@ -6,7 +6,7 @@
  */
 
 /******************************************************************************
- * Copyright 2009-2012, Qualcomm Innovation Center, Inc.
+ * Copyright 2009-2013, Qualcomm Innovation Center, Inc.
  *
  *    Licensed under the Apache License, Version 2.0 (the "License");
  *    you may not use this file except in compliance with the License.
@@ -31,7 +31,7 @@
 
 #include <alljoyn/MsgArg.h>
 #include <alljoyn/Session.h>
-#include <Status.h>
+#include <alljoyn/Status.h>
 
 namespace ajn {
 
@@ -56,6 +56,8 @@ static const uint8_t ALLJOYN_FLAG_NO_REPLY_EXPECTED  = 0x01;
 static const uint8_t ALLJOYN_FLAG_AUTO_START         = 0x02;
 /** Allow messages from remote hosts (valid only in Hello message) */
 static const uint8_t ALLJOYN_FLAG_ALLOW_REMOTE_MSG   = 0x04;
+/** Sessionless message  */
+static const uint8_t ALLJOYN_FLAG_SESSIONLESS        = 0x10;
 /** Global (bus-to-bus) broadcast */
 static const uint8_t ALLJOYN_FLAG_GLOBAL_BROADCAST   = 0x20;
 /** Header is compressed */
@@ -66,12 +68,6 @@ static const uint8_t ALLJOYN_FLAG_ENCRYPTED          = 0x80;
 
 /** ALLJOYN protocol version */
 static const uint8_t ALLJOYN_MAJOR_PROTOCOL_VERSION  = 1;
-
-/*
- * Forward declarations.
- */
-class RemoteEndpoint;
-
 
 /** Message types */
 typedef enum {
@@ -105,6 +101,14 @@ typedef enum {
     ALLJOYN_HDR_FIELD_SESSION_ID,               ///< Session id field type
     ALLJOYN_HDR_FIELD_UNKNOWN                   ///< unknown header field type also used as maximum number of header field types.
 } AllJoynFieldType;
+
+/** Message states */
+typedef enum {
+    MESSAGE_NEW,
+    MESSAGE_HEADERFIELDS,
+    MESSAGE_HEADER_BODY,
+    MESSAGE_COMPLETE
+}AllJoynMessageState;
 
 
 /** AllJoyn header fields */
@@ -151,8 +155,15 @@ class HeaderFields {
  * Forward definition
  */
 class _Message;
+class _RemoteEndpoint;
 class BusAttachment;
 
+/**
+ * @cond ALLJOYN_DEV
+ * @internal
+ */
+typedef qcc::ManagedObj<_RemoteEndpoint> RemoteEndpoint;
+/// @endcond
 /**
  * Message is a reference counted (managed) version of _Message
  */
@@ -160,17 +171,20 @@ typedef qcc::ManagedObj<_Message> Message;
 
 
 /**
- * This class implements the functionality underlying the #Message class. Instances of #_Message should not be declared directly by applications. Rather applications create instances of
- * the class #Message which handles reference counting for the underlying #_Message instance. The members of #_Message are always accessed indirectly via #Message.
+ * This class implements the functionality underlying the #Message class. Instances
+ * of #_Message should not be declared directly by applications. Rather applications
+ * create instances of the class #Message which handles reference counting for the
+ * underlying #_Message instance. The members of #_Message are always accessed
+ * indirectly via #Message.
  */
 class _Message {
 
     friend class BusObject;
     friend class ProxyBusObject;
-    friend class RemoteEndpoint;
     friend class EndpointAuth;
-    friend class LocalEndpoint;
-    friend class NullEndpoint;
+    friend class _RemoteEndpoint;
+    friend class _LocalEndpoint;
+    friend class _NullEndpoint;
     friend class DaemonRouter;
     friend class AllJoynObj;
     friend class DeferredMsg;
@@ -199,6 +213,13 @@ class _Message {
      * @return  Return true if this is a global broadcast message.
      */
     bool IsGlobalBroadcast() const { return IsBroadcastSignal() && (msgHeader.flags & ALLJOYN_FLAG_GLOBAL_BROADCAST); }
+
+    /**
+     * Determin if message is sessionless.
+     *
+     * @return   Return true if this message was sent sessionless
+     */
+    bool IsSessionless() const { return msgHeader.flags & ALLJOYN_FLAG_SESSIONLESS; }
 
     /**
      * Returns the flags for the message.
@@ -243,11 +264,20 @@ class _Message {
 
     /**
      * Return the type of the message
+     *
+     * See also these sample file(s): @n
+     * windows/Service/Service.cpp @n
+     *
+     * @return  The type of message which can be one of MESSAGE_INVALID, MESSAGE_METHOD_CALL, MESSAGE_METHOD_RET,
+     *          MESSAGE_ERROR, or MESSAGE_SIGNAL.
      */
     AllJoynMessageType GetType() const { return (AllJoynMessageType)msgHeader.msgType; }
 
     /**
      * Return the arguments for this message.
+     *
+     * See also these sample file(s): @n
+     * windows/Service/Service.cpp @n
      *
      * @param[out] args  Returns the arguments
      * @param[out] numArgs The number of arguments
@@ -256,6 +286,43 @@ class _Message {
 
     /**
      * Return a specific argument.
+     *
+     * See also these sample file(s): @n
+     * basic/basic_client.cc @n
+     * basic/basic_service.cc @n
+     * basic/signalConsumer_client.cc @n
+     * chat/android/jni/Chat_jni.cpp @n
+     * chat/linux/chat.cc @n
+     * FileTransfer/FileTransferClient.cc @n
+     * secure/DeskTopSharedKSClient.cc @n
+     * secure/DeskTopSharedKSService.cc @n
+     * simple/android/client/jni/Client_jni.cpp @n
+     * simple/android/service/jni/Service_jni.cpp @n
+     * windows/chat/ChatLib32/ChatClasses.cpp @n
+     * windows/Client/Client.cpp @n
+     * windows/PhotoChat/AllJoynBusLib/AllJoynBusLib.cpp @n
+     * windows/PhotoChat/AllJoynBusLib/AllJoynConnection.cpp @n
+     * windows/Service/Service.cpp @n
+     *
+     * For Windows 8 see also these sample file(s): @n
+     * cpp/AllJoynStreaming/src/MediaSink.cc @n
+     * cpp/AllJoynStreaming/src/MediaSource.cc @n
+     * cpp/Basic/Basic_Client/BasicClient/MainPage.xaml.cpp @n
+     * cpp/Basic/Basic_Service/BasicService/AllJoynObjects.cpp @n
+     * cpp/Basic/Signal_Consumer_Client/SignalConsumerClient/AllJoynObjects.cpp @n
+     * cpp/Chat/Chat/AllJoynObjects.cpp @n
+     * cpp/Secure/Secure/AllJoynObjects.cpp @n
+     * cpp/Secure/Secure/MainPage.xaml.cpp @n
+     * csharp/Basic/Basic_Client/BasicClient/MainPage.xaml.cs @n
+     * csharp/Basic/Basic_Service/BasicService/Common/BasicServiceBusObject.cs @n
+     * csharp/Basic/Signal_Consumer_Client/SignalConsumerClient/Common/SignalConsumerBusListener.cs @n
+     * csharp/BusStress/BusStress/Common/ServiceBusObject.cs @n
+     * csharp/BusStress/BusStress/Common/StressOperation.cs @n
+     * csharp/chat/chat/Common/ChatSessionObject.cs @n
+     * csharp/FileTransfer/Client/Common/FileTransferBusObject.cs @n
+     * csharp/Secure/Secure/Common/Client.cs @n
+     * csharp/Secure/Secure/Common/SecureBusObject.cs @n
+     * csharp/Sessions/Sessions/Common/MyBusObject.cs @n
      *
      * @param argN  The index of the argument to get.
      *
@@ -306,6 +373,12 @@ class _Message {
 
     /**
      * Accessor function to get the object path for this message
+     *
+     * See also these sample file(s): @n
+     * windows/chat/AlljoynSetup.cs @n
+     * windows/chat/ChatLib32/ChatLib32.cpp @n
+     * windows/chat/ChatLib32/ChatLib32.h @n
+     *
      * @return
      *      - The AllJoyn object path string stored in the AllJoyn header field
      *      - An empty string if unable to find the AllJoyn object path
@@ -320,6 +393,35 @@ class _Message {
 
     /**
      * Accessor function to get the interface for this message
+     *
+     * See also these sample file(s): @n
+     * basic/basic_client.cc @n
+     * basic/basic_service.cc @n
+     * chat/android/jni/Chat_jni.cpp @n
+     * chat/linux/chat.cc @n
+     * secure/DeskTopSharedKSClient.cc @n
+     * secure/DeskTopSharedKSService.cc @n
+     * simple/android/service/jni/Service_jni.cpp @n
+     * windows/chat/ChatLib32/ChatClasses.cpp @n
+     * windows/Client/Client.cpp @n
+     * windows/PhotoChat/AllJoynBusLib/AllJoynConnection.cpp @n
+     * windows/Service/Service.cpp @n
+     *
+     * For Windows 8 see also these sample file(s): @n
+     * cpp/AllJoynStreaming/src/MediaCommon.cc @n
+     * cpp/Basic/Basic_Client/BasicClient/MainPage.xaml.cpp @n
+     * cpp/Basic/Basic_Service/BasicService/AllJoynObjects.cpp @n
+     * cpp/Basic/Signal_Consumer_Client/SignalConsumerClient/AllJoynObjects.cpp @n
+     * cpp/Basic/Signal_Service/SignalService/AllJoynObjects.cpp @n
+     * cpp/Chat/Chat/AllJoynObjects.cpp @n
+     * cpp/Secure/Secure/MainPage.xaml.cpp @n
+     * csharp/Basic/Basic_Client/BasicClient/MainPage.xaml.cs @n
+     * csharp/Basic/Signal_Consumer_Client/SignalConsumerClient/Common/SignalConsumerBusListener.cs @n
+     * csharp/BusStress/BusStress/Common/StressOperation.cs @n
+     * csharp/chat/chat/Common/ChatSessionObject.cs @n
+     * csharp/FileTransfer/Client/Common/FileTransferBusObject.cs @n
+     * csharp/Secure/Secure/Common/Client.cs @n
+     *
      * @return
      *      - The AllJoyn interface string stored in the AllJoyn header field
      *      - An empty string if unable to find the interface
@@ -362,6 +464,13 @@ class _Message {
 
     /**
      * Accessor function to get the sender for this message.
+     *
+     * See also these sample file(s): @n
+     * chat/android/jni/Chat_jni.cpp @n
+     * chat/linux/chat.cc @n
+     * simple/android/service/jni/Service_jni.cpp @n
+     * windows/chat/ChatLib32/ChatClasses.cpp @n
+     * windows/PhotoChat/AllJoynBusLib/AllJoynConnection.cpp @n
      *
      * @return
      *      - The senders well-known name string stored in the AllJoyn header field.
@@ -417,6 +526,10 @@ class _Message {
     /**
      * Accessor function to get the session id for the message.
      *
+     * For Windows 8 see also these sample file(s): @n
+     * csharp/Sessions/Sessions/Common/SessionOperations.cs @n
+     * csharp/Sessions/Sessions/MainPage.xaml.cs @n
+     *
      * @return
      *      - Session id for the message
      *      - 0 'zero' if sender did not specify a session
@@ -466,7 +579,6 @@ class _Message {
     /**
      * In debug builds returns a string that provides a brief description of the message. In release
      * builds returns and empty string.
-     *
      * @return a brief description of the message or an empty string.
      */
     qcc::String Description() const;
@@ -617,8 +729,8 @@ class _Message {
      * @param args        The signal argument list (can be NULL)
      * @param numArgs     The number of arguments
      * @param flags       A logical OR of the AllJoyn flags.
-     * @param timeToLive  Time-to-live in milliseconds. Signals that cannot be sent within this time
-     *                    limit are discarded. Zero indicates reliable delivery.
+     * @param timeToLive  Time-to-live. Units are seconds for sessionless signals. Milliseconds for non-sessionless signals.
+     *                    Signals that cannot be sent within this time limit are discarded. Zero indicates reliable delivery.
      * @return
      *      - #ER_OK if successful
      *      - An error status otherwise
@@ -652,7 +764,35 @@ class _Message {
 
     /**
      * @internal
-     * Reads and unmarshals a message from a source. Only the message header is unmarshaled at this
+     * Reads a message from a remote endpoint.
+     *
+     * @param endpoint       The endpoint to marshal the message data from.
+     * @param checkSender    True if message's sender field should be validated against the endpoint's unique name.
+     * @param pedantic       Perform detailed checks on the header fields.
+     * @param timeout        If non-zero, a timeout in milliseconds to wait for a message to unmarshal.
+     * @return
+     *      - #ER_OK if successful
+     *      - An error status otherwise
+     */
+    QStatus Read(RemoteEndpoint& endpoint, bool checkSender, bool pedantic = true, uint32_t timeout = 0);
+
+    /**
+     * @internal
+     * Reads a message from a remote endpoint. If data is not available it returns immediately
+     *
+     * @param endpoint       The endpoint to marshal the message data from.
+     * @param checkSender    True if message's sender field should be validated against the endpoint's unique name.
+     * @param pedantic       Perform detailed checks on the header fields.
+     * @return
+     *      - #ER_OK if successful i.e. message is complete
+     *      - #ER_END_OF_DATA if message is incomplete
+     *      - An error status otherwise
+     */
+    QStatus ReadNonBlocking(RemoteEndpoint& endpoint, bool checkSender, bool pedantic = true);
+
+    /**
+     * @internal
+     * Unmarshals a message from a remote endpoint. Only the message header is unmarshaled at this
      * time.
      *
      * @param endpoint       The endpoint to marshal the message data from.
@@ -667,7 +807,7 @@ class _Message {
 
     /**
      * @internal
-     * Deliver a marshaled message to an sink.
+     * Deliver a marshaled message to a remote endpoint.
      *
      * @param endpoint   Endpoint to receive marshaled message.
      * @return
@@ -676,6 +816,16 @@ class _Message {
      */
     QStatus Deliver(RemoteEndpoint& endpoint);
 
+    /**
+     * @internal
+     * Deliver a marshaled message to a remote endpoint. Non-blocking
+     *
+     * @param endpoint   Endpoint to receive marshaled message.
+     * @return
+     *      - #ER_OK if successful
+     *      - An error status otherwise
+     */
+    QStatus DeliverNonBlocking(RemoteEndpoint& endpoint);
     /**
      * @internal
      * Marshal the message again with the new sender name if one was provided.
@@ -775,7 +925,6 @@ class _Message {
     bool endianSwap;             ///< true if endianness will be swapped.
 
     MessageHeader msgHeader;     ///< Current message header.
-
     uint8_t* _msgBuf;            ///< Pointer to the current msg buffer.
     uint64_t* msgBuf;            ///< Pointer to the current msg buffer (8 byte aligned pointer into _msgBuf).
     MsgArg* msgArgs;             ///< Pointer to the unmarshaled arguments.
@@ -786,7 +935,7 @@ class _Message {
     uint8_t* bufPos;             ///< Pointer to the position in buffer.
     uint8_t* bodyPtr;            ///< Pointer to start of message body.
 
-    uint16_t ttl;                ///< Time to live
+    uint16_t ttl;                ///< Time to live (units of seconds for sessionless. MS for everything else)
     uint32_t timestamp;          ///< Timestamp (local time) for messages with a ttl (time to live).
 
     qcc::String replySignature;  ///< Expected reply signature for a method call
@@ -798,6 +947,15 @@ class _Message {
     qcc::SocketFd* handles;      ///< Array of file/socket descriptors.
     size_t numHandles;           ///< Number of handles in the handles array
     bool encrypt;                ///< True if the message is to be encrypted
+
+    AllJoynMessageState readState;  ///< The current state of the message during read.
+    size_t pktSize;                 ///< Packet size for this message.
+    size_t countRead;               ///< Number of bytes remaining to read for completion of the message.
+    size_t maxFds;                  ///< Store the number of max FDs for the endpoint, so it doesnt need to be calculated each time.
+
+    AllJoynMessageState writeState; ///< The current state of the message during write.
+    uint8_t* writePtr;              ///< Pointer to the current write position in the buffer.
+    size_t countWrite;              ///< Number of bytes remaining to write for completion of the message.
 
     /**
      * The header fields for this message. Which header fields are present depends on the message
@@ -849,6 +1007,9 @@ class _Message {
      */
     qcc::String ToString(const MsgArg* args, size_t numArgs) const;
 
+    /* Internal methods for read */
+    inline QStatus InterpretHeader();
+    QStatus PullBytes(RemoteEndpoint& endpoint, bool checkSender, bool pedantic = true, uint32_t timeout = 0);
 };
 
 }

@@ -35,14 +35,16 @@ using namespace std;
 using namespace qcc;
 using namespace ajn;
 
-BusController::BusController(Bus& alljoynBus) :
+BusController::BusController(Bus& alljoynBus, AuthListener* authListener) :
     bus(alljoynBus),
+    authListener(authListener),
     dbusObj(bus, this),
     alljoynObj(bus, this),
+    sessionlessObj(bus, this),
 #ifndef NDEBUG
     alljoynDebugObj(bus, this),
 #endif
-    initComplete(NULL)
+    initComplete(false)
 
 {
     DaemonRouter& router(reinterpret_cast<DaemonRouter&>(bus.GetInternal().GetRouter()));
@@ -51,18 +53,13 @@ BusController::BusController(Bus& alljoynBus) :
 
 BusController::~BusController()
 {
-    DaemonRouter& router(reinterpret_cast<DaemonRouter&>(bus.GetInternal().GetRouter()));
-    router.SetBusController(NULL);
-    bus.Stop();
-    bus.Join();
+    Stop();
+    Join();
 }
 
 QStatus BusController::Init(const qcc::String& listenSpecs)
 {
     QStatus status;
-    qcc::Event initEvent;
-
-    initComplete = &initEvent;
 
     /*
      * Start the object initialization chain (see ObjectRegistered callback below)
@@ -75,7 +72,9 @@ QStatus BusController::Init(const qcc::String& listenSpecs)
             status = bus.Start();
         }
         if (status == ER_OK) {
-            status = Event::Wait(initEvent);
+            while (!initComplete) {
+                qcc::Sleep(4);
+            }
         }
         if (status == ER_OK) {
             status = bus.StartListen(listenSpecs.c_str());
@@ -86,7 +85,78 @@ QStatus BusController::Init(const qcc::String& listenSpecs)
         }
     }
 
-    initComplete = NULL;
+    return status;
+}
+
+QStatus BusController::Stop()
+{
+    QStatus status = dbusObj.Stop();
+    if (status != ER_OK) {
+        QCC_LogError(status, ("dbusObj::Stop failed"));
+    }
+
+    QStatus tStatus = alljoynObj.Stop();
+    if (tStatus != ER_OK) {
+        QCC_LogError(tStatus, ("alljoynObj::Stop failed"));
+    }
+    status = (status == ER_OK) ? tStatus : status;
+
+    tStatus = sessionlessObj.Stop();
+    if (tStatus != ER_OK) {
+        QCC_LogError(tStatus, ("sessionlessObj::Stop failed"));
+    }
+    status = (status == ER_OK) ? tStatus : status;
+
+#ifndef NDEBUG
+    tStatus = alljoynDebugObj.Stop();
+    if (tStatus != ER_OK) {
+        QCC_LogError(tStatus, ("alljoynDebugObj::Stop failed"));
+    }
+    status = (status == ER_OK) ? tStatus : status;
+#endif
+
+    tStatus = bus.Stop();
+    if (tStatus != ER_OK) {
+        QCC_LogError(tStatus, ("bus::Stop failed"));
+    }
+    status = (status == ER_OK) ? tStatus : status;
+
+    return status;
+}
+
+QStatus BusController::Join()
+{
+    QStatus status = dbusObj.Join();
+    if (status != ER_OK) {
+        QCC_LogError(status, ("dbusObj::Join failed"));
+    }
+
+    QStatus tStatus = alljoynObj.Join();
+    if (tStatus != ER_OK) {
+        QCC_LogError(tStatus, ("alljoynObj::Join failed"));
+    }
+    status = (status == ER_OK) ? tStatus : status;
+
+    tStatus = sessionlessObj.Join();
+    if (tStatus != ER_OK) {
+        QCC_LogError(tStatus, ("sessionlessObj::Join failed"));
+    }
+    status = (status == ER_OK) ? tStatus : status;
+
+#ifndef NDEBUG
+    tStatus = alljoynDebugObj.Join();
+    if (tStatus != ER_OK) {
+        QCC_LogError(tStatus, ("alljoynDebugObj::Join failed"));
+    }
+    status = (status == ER_OK) ? tStatus : status;
+#endif
+
+    tStatus = bus.Join();
+    if (tStatus != ER_OK) {
+        QCC_LogError(tStatus, ("bus::Join failed"));
+    }
+    status = (status == ER_OK) ? tStatus : status;
+
     return status;
 }
 
@@ -102,24 +172,40 @@ QStatus BusController::Init(const qcc::String& listenSpecs)
 void BusController::ObjectRegistered(BusObject* obj)
 {
     QStatus status;
+    bool isDone = false;
 
     if (obj == &dbusObj) {
         status = alljoynObj.Init();
-        if (status == ER_OK) {
-            return;
+        if (status != ER_OK) {
+            isDone = true;
+            QCC_LogError(status, ("alljoynObj::Init failed"));
         }
-        QCC_LogError(status, ("alljoynObj::Init failed"));
+    }
+    if (obj == &alljoynObj) {
+        status = sessionlessObj.Init();
+        if (status != ER_OK) {
+            isDone = true;
+            QCC_LogError(status, ("sessionlessObj::Init failed"));
+        }
     }
 #ifndef NDEBUG
-    if (obj == &alljoynObj) {
+    if (obj == &sessionlessObj) {
         status = alljoynDebugObj.Init();
-        if (status == ER_OK) {
-            return;
+        if (status != ER_OK) {
+            isDone = true;
+            QCC_LogError(status, ("alljoynDebugObj::Init failed"));
         }
-        QCC_LogError(status, ("alljoynDebugObj::Init failed"));
+    }
+    if (obj == &alljoynDebugObj) {
+        isDone = true;
+    }
+#else
+    if (obj == &sessionlessObj) {
+        isDone = true;
     }
 #endif
-    if (initComplete) {
-        initComplete->SetEvent();
+
+    if (isDone) {
+        initComplete = true;
     }
 }

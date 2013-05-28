@@ -31,7 +31,7 @@
 
 #include <alljoyn/version.h>
 
-#include <Status.h>
+#include <alljoyn/Status.h>
 
 using namespace qcc;
 using namespace std;
@@ -291,6 +291,33 @@ static TEST_CASE testVector[] = {
         "00 01 02 03 04 05 06 07 08 09 0A 0B 0C 0D 0E 0F 10 11 12 13 14 15 16 17 18 19 1A 1B 1C 1D 1E",
         "00 01 02 03 04 05 06 07 58 8C 97 9A 61 C6 63 D2 F0 66 D0 C2 C0 F9 89 80 6D 5F 6B 61 DA C3 84 50 9D A6 54 E3 2D EA C3 69 C2 DA E7 13 3C B0 8D",
         16
+    },
+    {
+        /* =============== Small payload ================== */
+        "C0 C1 C2 C3 C4 C5 C6 C7 C8 C9 CA CB CC CD CE CF",
+        "00 00 00 03 02 01 00 A0 A1 A2 A3 A4 A5",
+        8,
+        "00 01 02 03 04 05 06 07 08 09 0A 0B 0C 0D",
+        "00 01 02 03 04 05 06 07 58 8C 97 9A 61 C6 B7 C0 0B B0 77 80 9C AE",
+        8
+    },
+    {
+        /* =============== Small payload ================== */
+        "C0 C1 C2 C3 C4 C5 C6 C7 C8 C9 CA CB CC CD CE CF",
+        "00 00 00 03 02 01 00 A0 A1 A2 A3 A4 A5",
+        1,
+        "00 01 02 03 04 05 06 07 08 09 0A 0B 0C 0D 0E 0F 10 11",
+        "00 51 87 9E 95 68 CD 6A D5 E9 7D C9 DD D9 E2 90 87 64 3E B8 68 CB F8 E0 E0 CC",
+        8
+    },
+    {
+        /* =============== Minimal header and payload ================== */
+        "C0 C1 C2 C3 C4 C5 C6 C7 C8 C9 CA CB CC CD CE CF",
+        "00 00 00 03 02 01 00 A0 A1 A2 A3 A4 A5",
+        1,
+        "00 01",
+        "00 51 C0 EE D5 48 22 01 30 D4",
+        8
     }
 };
 
@@ -342,6 +369,24 @@ int main(int argc, char** argv)
     }
 
     printf("AES CCM unit test PASSED\n");
+
+    {
+        static const char expect[] = "F1 97 87 71 64 04 91 8C A2 0F 17 4C FF 2E 16 5F 21 B1 7A 70 C4 72 48 0A E9 18 91 B5 BB 8D D2 61 CB D4 27 36 12 D4 1B C6";
+        const char secret[] = "1234ABCDE";
+        qcc::String seed = "ABCDEFGHIJKLMNOPQRSTUVWXYZ1234";
+        uint8_t out[40];
+        status = Crypto_PseudorandomFunctionCCM(KeyBlob((uint8_t*)secret, 9, KeyBlob::GENERIC), "prf test", seed, out, sizeof(out));
+        if (status != ER_OK) {
+            printf("Crypto_PseudorandomFunctionCCM %s\n", QCC_StatusText(status));
+            goto ErrorExit;
+        }
+        String result = BytesToHexString(out, sizeof(out), false, ' ');
+        if (result != expect) {
+            printf("Crypto_PseudorandomFunctionCCM test FAILED\n");
+        }
+        printf("Crypto_PseudorandomFunctionCCM test PASSED\n");
+    }
+
     return 0;
 
 ErrorExit:

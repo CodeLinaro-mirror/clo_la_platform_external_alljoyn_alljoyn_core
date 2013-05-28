@@ -314,6 +314,7 @@ const char* IpNameServiceImpl::IPV6_MULTICAST_GROUP = "ff03::efff:2529";
 
 #endif
 
+
 #if 1
 //
 // This is the IANA assigned IPv4 multicast group for AllJoyn.  This is
@@ -445,22 +446,34 @@ bool IpNameServiceImplWildcardMatch(qcc::String str, qcc::String pat)
 }
 
 IpNameServiceImpl::IpNameServiceImpl()
-    : Thread("IpNameServiceImpl"), m_state(IMPL_SHUTDOWN), m_terminal(false),
-    m_callback(0), m_port(0),
-    m_reliableIPv4Port(0), m_unreliableIPv4Port(0), m_reliableIPv6Port(0), m_unreliableIPv6Port(0),
-    m_timer(0), m_tDuration(DEFAULT_DURATION),
+    : Thread("IpNameServiceImpl"), m_state(IMPL_SHUTDOWN), m_isProcSuspending(false),
+    m_terminal(false), m_protect_callback(false), m_timer(0), m_tDuration(DEFAULT_DURATION),
     m_tRetransmit(RETRANSMIT_TIME), m_tQuestion(QUESTION_TIME),
     m_modulus(QUESTION_MODULUS), m_retries(NUMBER_RETRIES),
     m_loopback(false), m_enableIPv4(false), m_enableIPv6(false),
-    m_any(false), m_wakeEvent(), m_forceLazyUpdate(false),
-    m_enabled(false), m_doEnable(false), m_doDisable(false)
+    m_wakeEvent(), m_forceLazyUpdate(false),
+    m_enabled(false), m_doEnable(false), m_doDisable(false),
+    m_ipv4QuietSockFd(-1), m_ipv6QuietSockFd(-1)
 {
-    QCC_DbgPrintf(("IpNameServiceImpl::IpNameServiceImpl()"));
+    QCC_DbgHLPrintf(("IpNameServiceImpl::IpNameServiceImpl()"));
+
+    memset(&m_any[0], 0, sizeof(m_any));
+    memset(&m_callback[0], 0, sizeof(m_callback));
+
+    memset(&m_enabledReliableIPv4[0], 0, sizeof(m_enabledReliableIPv4));
+    memset(&m_enabledUnreliableIPv4[0], 0, sizeof(m_enabledUnreliableIPv4));
+    memset(&m_enabledReliableIPv6[0], 0, sizeof(m_enabledReliableIPv6));
+    memset(&m_enabledUnreliableIPv6[0], 0, sizeof(m_enabledUnreliableIPv6));
+
+    memset(&m_reliableIPv4Port[0], 0, sizeof(m_reliableIPv4Port));
+    memset(&m_unreliableIPv4Port[0], 0, sizeof(m_unreliableIPv4Port));
+    memset(&m_reliableIPv6Port[0], 0, sizeof(m_reliableIPv6Port));
+    memset(&m_unreliableIPv6Port[0], 0, sizeof(m_unreliableIPv6Port));
 }
 
 QStatus IpNameServiceImpl::Init(const qcc::String& guid, bool loopback)
 {
-    QCC_DbgPrintf(("IpNameServiceImpl::Init()"));
+    QCC_DbgHLPrintf(("IpNameServiceImpl::Init()"));
 
     //
     // Can only call Init() if the object is not running or in the process
@@ -482,6 +495,16 @@ QStatus IpNameServiceImpl::Init(const qcc::String& guid, bool loopback)
     m_enableIPv4 = config->Get("ip_name_service/property@enable_ipv4", "true") == "true";
     m_enableIPv6 = config->Get("ip_name_service/property@enable_ipv6", "true") == "true";
     m_broadcast = config->Get("ip_name_service/property@disable_directed_broadcast", "false") == "false";
+
+    //
+    // Override the broadcast bit so we never actually use it (it didn't actually
+    // work any better than multicast as it happens).
+    //
+#ifdef QCC_OS_WINRT
+    m_broadcast = true;
+#else
+    m_broadcast = false;
+#endif
 
     m_guid = guid;
     m_loopback = loopback;
@@ -509,7 +532,7 @@ QStatus IpNameServiceImpl::Init(const qcc::String& guid, bool loopback)
 //
 IpNameServiceImpl::~IpNameServiceImpl()
 {
-    QCC_DbgPrintf(("IpNameServiceImpl::~IpNameServiceImpl()"));
+    QCC_DbgHLPrintf(("IpNameServiceImpl::~IpNameServiceImpl()"));
 
     //
     // Stop the worker thread to get things calmed down.
@@ -528,16 +551,34 @@ IpNameServiceImpl::~IpNameServiceImpl()
     ClearLiveInterfaces();
 #endif
 
-    //
-    // We can just blow away the requested interfaces without a care.
-    //
-    m_requestedInterfaces.clear();
+    for (uint32_t i = 0; i < N_TRANSPORTS; ++i) {
+        //
+        // Delete any callbacks that any users of this class may have set.  We
+        // assume we are not multithreaded at this point.
+        //
+        delete m_callback[i];
+        m_callback[i] = NULL;
+
+        //
+        // We can just blow away the requested interfaces without a care since
+        // nobody else clears them and we are obviously done with them.
+        //
+        m_requestedInterfaces[i].clear();
+    }
 
     //
-    // Delete any callbacks that a user of this class may have set.
+    // If we opened a socket to send quiet responses (unicast, not over the
+    // multicast channel) we need to close it.
     //
-    delete m_callback;
-    m_callback = 0;
+    if (m_ipv4QuietSockFd != -1) {
+        qcc::Close(m_ipv4QuietSockFd);
+        m_ipv4QuietSockFd = -1;
+    }
+
+    if (m_ipv6QuietSockFd != -1) {
+        qcc::Close(m_ipv6QuietSockFd);
+        m_ipv6QuietSockFd = -1;
+    }
 
     //
     // All shut down and ready for bed.
@@ -545,9 +586,52 @@ IpNameServiceImpl::~IpNameServiceImpl()
     m_state = IMPL_SHUTDOWN;
 }
 
-QStatus IpNameServiceImpl::OpenInterface(const qcc::String& name)
+QStatus IpNameServiceImpl::CreateVirtualInterface(const qcc::IfConfigEntry& entry)
 {
-    QCC_DbgPrintf(("IpNameServiceImpl::OpenInterface(%s)", name.c_str()));
+    QCC_DbgPrintf(("IpNameServiceImpl::CreateVirtualInterface(%s)", entry.m_name.c_str()));
+
+    std::vector<qcc::IfConfigEntry>::const_iterator it = m_virtualInterfaces.begin();
+    for (; it != m_virtualInterfaces.end(); it++) {
+        if (it->m_name == entry.m_name) {
+            QCC_DbgPrintf(("Interface(%s) already exists", entry.m_name.c_str()));
+            return ER_FAIL;
+        }
+    }
+    m_virtualInterfaces.push_back(entry);
+    m_forceLazyUpdate = true;
+    m_wakeEvent.SetEvent();
+    return ER_OK;
+}
+
+QStatus IpNameServiceImpl::DeleteVirtualInterface(const qcc::String& ifceName)
+{
+    QCC_DbgPrintf(("IpNameServiceImpl::DeleteVirtualInterface(%s)", ifceName.c_str()));
+
+    std::vector<qcc::IfConfigEntry>::iterator it = m_virtualInterfaces.begin();
+    for (; it != m_virtualInterfaces.end(); it++) {
+        if (it->m_name == ifceName) {
+            m_virtualInterfaces.erase(it);
+            m_forceLazyUpdate = true;
+            m_wakeEvent.SetEvent();
+            return ER_OK;
+        }
+    }
+    QCC_DbgPrintf(("Interface(%s) does not exist", ifceName.c_str()));
+    return ER_FAIL;
+}
+
+QStatus IpNameServiceImpl::OpenInterface(TransportMask transportMask, const qcc::String& name)
+{
+    QCC_DbgHLPrintf(("IpNameServiceImpl::OpenInterface(%s)", name.c_str()));
+
+    //
+    // Exactly one bit must be set in a transport mask in order to identify the
+    // one transport (in the AllJoyn sense) that is making the request.
+    //
+    if (CountOnes(transportMask) != 1) {
+        QCC_LogError(ER_BAD_TRANSPORT_MASK, ("IpNameServiceImpl::OpenInterface(): Bad transport mask"));
+        return ER_BAD_TRANSPORT_MASK;
+    }
 
     //
     // Can only call OpenInterface() if the object is running.
@@ -563,18 +647,23 @@ QStatus IpNameServiceImpl::OpenInterface(const qcc::String& name)
     //
     if (name == INTERFACES_WILDCARD) {
         qcc::IPAddress wildcard("0.0.0.0");
-        return OpenInterface(wildcard);
+        return OpenInterface(transportMask, wildcard);
     }
-    //
 
+    uint32_t transportIndex = IndexFromBit(transportMask);
+    assert(transportIndex < 16 && "IpNameServiceImpl::OpenInterface(): Bad transport index");
+
+    //
     // There are at least two threads that can wander through the vector below
     // so we need to protect access to the list with a convenient mutex.
     //
+    // printf("%s: m_mutex.Lock()\n", __FUNCTION__);
     m_mutex.Lock();
 
-    for (uint32_t i = 0; i < m_requestedInterfaces.size(); ++i) {
-        if (m_requestedInterfaces[i].m_interfaceName == name) {
+    for (uint32_t i = 0; i < m_requestedInterfaces[transportIndex].size(); ++i) {
+        if (m_requestedInterfaces[transportIndex][i].m_interfaceName == name) {
             QCC_DbgPrintf(("IpNameServiceImpl::OpenInterface(): Already opened."));
+            // printf("%s: m_mutex.Unlock()\n", __FUNCTION__);
             m_mutex.Unlock();
             return ER_OK;
         }
@@ -583,17 +672,31 @@ QStatus IpNameServiceImpl::OpenInterface(const qcc::String& name)
     InterfaceSpecifier specifier;
     specifier.m_interfaceName = name;
     specifier.m_interfaceAddr = qcc::IPAddress("0.0.0.0");
+    specifier.m_transportMask = transportMask;
 
-    m_requestedInterfaces.push_back(specifier);
+    m_requestedInterfaces[transportIndex].push_back(specifier);
     m_forceLazyUpdate = true;
     m_wakeEvent.SetEvent();
+    // printf("%s: m_mutex.Unlock()\n", __FUNCTION__);
     m_mutex.Unlock();
     return ER_OK;
 }
 
-QStatus IpNameServiceImpl::OpenInterface(const qcc::IPAddress& addr)
+QStatus IpNameServiceImpl::OpenInterface(TransportMask transportMask, const qcc::IPAddress& addr)
 {
-    QCC_DbgPrintf(("IpNameServiceImpl::OpenInterface(%s)", addr.ToString().c_str()));
+    QCC_DbgHLPrintf(("IpNameServiceImpl::OpenInterface(%s)", addr.ToString().c_str()));
+
+    //
+    // Exactly one bit must be set in a transport mask in order to identify the
+    // one transport (in the AllJoyn sense) that is making the request.
+    //
+    if (CountOnes(transportMask) != 1) {
+        QCC_LogError(ER_BAD_TRANSPORT_MASK, ("IpNameServiceImpl::OpenInterface(): Bad transport mask"));
+        return ER_BAD_TRANSPORT_MASK;
+    }
+
+    uint32_t transportIndex = IndexFromBit(transportMask);
+    assert(transportIndex < 16 && "IpNameServiceImpl::OpenInterface(): Bad transport index");
 
     //
     // Can only call OpenInterface() if the object is running.
@@ -607,6 +710,7 @@ QStatus IpNameServiceImpl::OpenInterface(const qcc::IPAddress& addr)
     // There are at least two threads that can wander through the vector below
     // so we need to protect access to the list with a convenient mutex.
     //
+    // printf("%s: m_mutex.Lock()\n", __FUNCTION__);
     m_mutex.Lock();
 
     //
@@ -619,18 +723,21 @@ QStatus IpNameServiceImpl::OpenInterface(const qcc::IPAddress& addr)
     // indicate this mode of operation and clear it if we see a CloseInterface()
     // on INADDR_ANY.  These calls are not reference counted.
     //
+    m_any[transportIndex] = false;
     if (addr == qcc::IPAddress("0.0.0.0") ||
         addr == qcc::IPAddress("0::0") ||
         addr == qcc::IPAddress("::")) {
         QCC_DbgPrintf(("IpNameServiceImpl::OpenInterface(): Wildcard address"));
-        m_any = true;
+        m_any[transportIndex] = true;
+        // printf("%s: m_mutex.Unlock()\n", __FUNCTION__);
         m_mutex.Unlock();
         return ER_OK;
     }
 
-    for (uint32_t i = 0; i < m_requestedInterfaces.size(); ++i) {
-        if (m_requestedInterfaces[i].m_interfaceAddr == addr) {
+    for (uint32_t i = 0; i < m_requestedInterfaces[transportIndex].size(); ++i) {
+        if (m_requestedInterfaces[transportIndex][i].m_interfaceAddr == addr) {
             QCC_DbgPrintf(("IpNameServiceImpl::OpenInterface(): Already opened."));
+            // printf("%s: m_mutex.Unlock()\n", __FUNCTION__);
             m_mutex.Unlock();
             return ER_OK;
         }
@@ -639,17 +746,28 @@ QStatus IpNameServiceImpl::OpenInterface(const qcc::IPAddress& addr)
     InterfaceSpecifier specifier;
     specifier.m_interfaceName = "";
     specifier.m_interfaceAddr = addr;
+    specifier.m_transportMask = transportMask;
 
-    m_requestedInterfaces.push_back(specifier);
+    m_requestedInterfaces[transportIndex].push_back(specifier);
     m_forceLazyUpdate = true;
     m_wakeEvent.SetEvent();
+    // printf("%s: m_mutex.Unlock()\n", __FUNCTION__);
     m_mutex.Unlock();
     return ER_OK;
 }
 
-QStatus IpNameServiceImpl::CloseInterface(const qcc::String& name)
+QStatus IpNameServiceImpl::CloseInterface(TransportMask transportMask, const qcc::String& name)
 {
-    QCC_DbgPrintf(("IpNameServiceImpl::CloseInterface(%s)", name.c_str()));
+    QCC_DbgHLPrintf(("IpNameServiceImpl::CloseInterface(%s)", name.c_str()));
+
+    //
+    // Exactly one bit must be set in a transport mask in order to identify the
+    // one transport (in the AllJoyn sense) that is making the request.
+    //
+    if (CountOnes(transportMask) != 1) {
+        QCC_LogError(ER_BAD_TRANSPORT_MASK, ("IpNameServiceImpl::CloseInterface(): Bad transport mask"));
+        return ER_BAD_TRANSPORT_MASK;
+    }
 
     //
     // Can only call CloseInterface() if the object is running.
@@ -659,20 +777,24 @@ QStatus IpNameServiceImpl::CloseInterface(const qcc::String& name)
         return ER_FAIL;
     }
 
+    uint32_t transportIndex = IndexFromBit(transportMask);
+    assert(transportIndex < 16 && "IpNameServiceImpl::CloseInterface(): Bad transport index");
+
     //
     // There are at least two threads that can wander through the vector below
     // so we need to protect access to the list with a convenient mutex.
     //
+    // printf("%s: m_mutex.Lock()\n", __FUNCTION__);
     m_mutex.Lock();
 
     //
     // use Meyers' idiom to keep iterators sane.  Note that we don't close the
     // socket in this call, we just remove the request and the lazy updator will
-    // just not use it when it re-evaluates what to do (called immediately below).
+    // just not use it when it re-evaluates what to do.
     //
-    for (vector<InterfaceSpecifier>::iterator i = m_requestedInterfaces.begin(); i != m_requestedInterfaces.end();) {
+    for (vector<InterfaceSpecifier>::iterator i = m_requestedInterfaces[transportIndex].begin(); i != m_requestedInterfaces[transportIndex].end();) {
         if ((*i).m_interfaceName == name) {
-            m_requestedInterfaces.erase(i++);
+            i = m_requestedInterfaces[transportIndex].erase(i);
         } else {
             ++i;
         }
@@ -680,13 +802,23 @@ QStatus IpNameServiceImpl::CloseInterface(const qcc::String& name)
 
     m_forceLazyUpdate = true;
     m_wakeEvent.SetEvent();
+    // printf("%s: m_mutex.Unlock()\n", __FUNCTION__);
     m_mutex.Unlock();
     return ER_OK;
 }
 
-QStatus IpNameServiceImpl::CloseInterface(const qcc::IPAddress& addr)
+QStatus IpNameServiceImpl::CloseInterface(TransportMask transportMask, const qcc::IPAddress& addr)
 {
-    QCC_DbgPrintf(("IpNameServiceImpl::CloseInterface(%s)", addr.ToString().c_str()));
+    QCC_DbgHLPrintf(("IpNameServiceImpl::CloseInterface(%s)", addr.ToString().c_str()));
+
+    //
+    // Exactly one bit must be set in a transport mask in order to identify the
+    // one transport (in the AllJoyn sense) that is making the request.
+    //
+    if (CountOnes(transportMask) != 1) {
+        QCC_LogError(ER_BAD_TRANSPORT_MASK, ("IpNameServiceImpl::CloseInterface(): Bad transport mask"));
+        return ER_BAD_TRANSPORT_MASK;
+    }
 
     //
     // Can only call CloseInterface() if the object is running.
@@ -696,10 +828,14 @@ QStatus IpNameServiceImpl::CloseInterface(const qcc::IPAddress& addr)
         return ER_FAIL;
     }
 
+    uint32_t transportIndex = IndexFromBit(transportMask);
+    assert(transportIndex < 16 && "IpNameServiceImpl::CloseInterface(): Bad transport index");
+
     //
     // There are at least two threads that can wander through the vector below
     // so we need to protect access to the list with a convenient mutex.
     //
+    // printf("%s: m_mutex.Lock()\n", __FUNCTION__);
     m_mutex.Lock();
 
     //
@@ -713,7 +849,8 @@ QStatus IpNameServiceImpl::CloseInterface(const qcc::IPAddress& addr)
         addr == qcc::IPAddress("0::0") ||
         addr == qcc::IPAddress("::")) {
         QCC_DbgPrintf(("IpNameServiceImpl::CloseInterface(): Wildcard address"));
-        m_any = false;
+        m_any[transportIndex] = false;
+        // printf("%s: m_mutex.Unlock()\n", __FUNCTION__);
         m_mutex.Unlock();
         return ER_OK;
     }
@@ -721,11 +858,11 @@ QStatus IpNameServiceImpl::CloseInterface(const qcc::IPAddress& addr)
     //
     // use Meyers' idiom to keep iterators sane.  Note that we don't close the
     // socket in this call, we just remove the request and the lazy updator will
-    // just not use it when it re-evaluates what to do (called immediately below).
+    // just not use it when it re-evaluates what to do.
     //
-    for (vector<InterfaceSpecifier>::iterator i = m_requestedInterfaces.begin(); i != m_requestedInterfaces.end();) {
+    for (vector<InterfaceSpecifier>::iterator i = m_requestedInterfaces[transportIndex].begin(); i != m_requestedInterfaces[transportIndex].end();) {
         if ((*i).m_interfaceAddr == addr) {
-            m_requestedInterfaces.erase(i++);
+            i = m_requestedInterfaces[transportIndex].erase(i);
         } else {
             ++i;
         }
@@ -733,6 +870,7 @@ QStatus IpNameServiceImpl::CloseInterface(const qcc::IPAddress& addr)
 
     m_forceLazyUpdate = true;
     m_wakeEvent.SetEvent();
+    // printf("%s: m_mutex.Unlock()\n", __FUNCTION__);
     m_mutex.Unlock();
     return ER_OK;
 }
@@ -740,6 +878,13 @@ QStatus IpNameServiceImpl::CloseInterface(const qcc::IPAddress& addr)
 void IpNameServiceImpl::ClearLiveInterfaces(void)
 {
     QCC_DbgPrintf(("IpNameServiceImpl::ClearLiveInterfaces()"));
+
+    //
+    // ClearLiveInterfaces is not called with the mutex taken so we need to
+    // grab it.
+    //
+    // printf("%s: m_mutex.Lock()\n", __FUNCTION__);
+    m_mutex.Lock();
 
     for (uint32_t i = 0; i < m_liveInterfaces.size(); ++i) {
         if (m_liveInterfaces[i].m_sockFd == -1) {
@@ -787,6 +932,9 @@ void IpNameServiceImpl::ClearLiveInterfaces(void)
 
     QCC_DbgPrintf(("IpNameServiceImpl::ClearLiveInterfaces(): Clear interfaces"));
     m_liveInterfaces.clear();
+
+    // printf("%s: m_mutex.Unlock()\n", __FUNCTION__);
+    m_mutex.Unlock();
 
     QCC_DbgPrintf(("IpNameServiceImpl::ClearLiveInterfaces(): Done"));
 }
@@ -840,6 +988,10 @@ void IpNameServiceImpl::LazyUpdateInterfaces(void)
         return;
     }
 
+    if (m_isProcSuspending) {
+        QCC_DbgPrintf(("IpNameServiceImpl::LazyUpdateInterfaces(): The process is suspending. Stop communicating with the outside world"));
+        return;
+    }
     //
     // Call IfConfig to get the list of interfaces currently configured in the
     // system.  This also pulls out interface flags, addresses and MTU.  If we
@@ -852,6 +1004,11 @@ void IpNameServiceImpl::LazyUpdateInterfaces(void)
     if (status != ER_OK) {
         QCC_LogError(status, ("LazyUpdateInterfaces: IfConfig() failed"));
         return;
+    }
+
+    // add the virtual network interfaces if any
+    if (m_virtualInterfaces.size() > 0) {
+        entries.insert(entries.end(), m_virtualInterfaces.begin(), m_virtualInterfaces.end());
     }
 
     //
@@ -900,37 +1057,77 @@ void IpNameServiceImpl::LazyUpdateInterfaces(void)
         //
         // The current real interface entry is a candidate for use.  We need to
         // decide if we are actually going to use it either based on the
-        // wildcard mode or the list of requestedInterfaces provided by our
-        // user.
+        // wildcard mode or the list of requestedInterfaces provided by each of
+        // the transports.
         //
         bool useEntry = false;
+        for (uint32_t j = 0; j < N_TRANSPORTS; ++j) {
+            QCC_DbgPrintf(("IpNameServiceImpl::LazyUpdateInterfaces(): Check out interface cantidates for transport %d", j));
 
-        if (m_any) {
-            QCC_DbgPrintf(("IpNameServiceImpl::LazyUpdateInterfaces(): Use because wildcard mode"));
-            useEntry = true;
-        } else {
-            for (uint32_t j = 0; j < m_requestedInterfaces.size(); ++j) {
-                //
-                // If the current real interface name matches the name in the
-                // requestedInterface list, we will try to use it.
-                //
-                if (m_requestedInterfaces[j].m_interfaceName.size() != 0 &&
-                    m_requestedInterfaces[j].m_interfaceName == entries[i].m_name) {
-                    QCC_DbgPrintf(("IpNameServiceImpl::LazyUpdateInterfaces(): Found matching requestedInterface name"));
-                    useEntry = true;
-                    break;
-                }
+            if (m_any[j]) {
+                QCC_DbgPrintf(("IpNameServiceImpl::LazyUpdateInterfaces(): Wildcard set mode for transport %d", j));
 
                 //
-                // If the current real interface IP Address matches the name in
-                // the requestedInterface list, we will try to use it.
+                // All interfaces means all except for "special use" interfaces
+                // like Wi-Fi Direct interfaces on Android.  We don't know what
+                // interfaces are actually in use by the Wi-Fi Direct subsystem
+                // but it does seem that any P2P-based interface will begin with
+                // the string "p2p" as in "p2p0" or "p2p-p2p0-0".
                 //
-                if (m_requestedInterfaces[j].m_interfaceName.size() == 0 &&
-                    m_requestedInterfaces[j].m_interfaceAddr == qcc::IPAddress(entries[i].m_addr)) {
-                    QCC_DbgPrintf(("IpNameServiceImpl::LazyUpdateInterfaces(): Found matching requestedInterface address"));
+                // Note that this assumes that the Wi-Fi Direct transport will
+                // never try to open an interface with a wild-card.
+                //
+#if defined(QCC_OS_ANDROID)
+                if (entries[i].m_name.find("p2p") == qcc::String::npos) {
+                    QCC_DbgPrintf(("IpNameServiceImpl::LazyUpdateInterfaces(): Use entry \"%s\" since not a P2P interface",
+                                   entries[i].m_name.c_str()));
                     useEntry = true;
-                    break;
                 }
+#else
+                //
+                // There is no such thing as a "special use" interface on any of
+                // our other platforms, so we always use them.
+                //
+                QCC_DbgPrintf(("IpNameServiceImpl::LazyUpdateInterfaces(): Use entry \"%s\" since P2P not supported",
+                               entries[i].m_name.c_str()));
+                useEntry = true;
+#endif
+            } else {
+                // printf("%s: m_mutex.Lock()\n", __FUNCTION__);
+                m_mutex.Lock();
+
+                QCC_DbgPrintf(("IpNameServiceImpl::LazyUpdateInterfaces(): m_any not set, look for explicitly requested interfaces for transport %d (%d currently requested)", j, m_requestedInterfaces[j].size()));
+                for (uint32_t k = 0; k < m_requestedInterfaces[j].size(); ++k) {
+
+                    QCC_DbgPrintf(("IpNameServiceImpl::LazyUpdateInterfaces(): Check out requested interfaces \"%s\"",
+                                   m_requestedInterfaces[j][k].m_interfaceName.c_str()));
+                    //
+                    // If the current real interface name matches the name in the
+                    // requestedInterface list, we will try to use it.
+                    //
+                    if (m_requestedInterfaces[j][k].m_interfaceName.size() != 0 &&
+                        m_requestedInterfaces[j][k].m_interfaceName == entries[i].m_name) {
+                        QCC_DbgPrintf(("IpNameServiceImpl::LazyUpdateInterfaces(): Use because found requestedInterface name "
+                                       " \"%s\" for transport %d", entries[i].m_name.c_str(), j));
+                        useEntry = true;
+                        break;
+                    }
+
+                    //
+                    // If the current real interface IP Address matches the name in
+                    // the requestedInterface list, we will try to use it.
+                    //
+                    if (m_requestedInterfaces[j][k].m_interfaceName.size() == 0 &&
+                        m_requestedInterfaces[j][k].m_interfaceAddr == qcc::IPAddress(entries[i].m_addr)) {
+                        QCC_DbgPrintf(("IpNameServiceImpl::LazyUpdateInterfaces(): Use because found requestedInterface address "
+                                       "\"%s\" for transport %d.", entries[i].m_addr.c_str(), i));
+                        useEntry = true;
+                        break;
+                    }
+                }
+
+                // printf("%s: m_mutex.Unlock()\n", __FUNCTION__);
+                m_mutex.Unlock();
             }
         }
 
@@ -1002,7 +1199,7 @@ void IpNameServiceImpl::LazyUpdateInterfaces(void)
             //
             if (m_broadcast && entries[i].m_flags & qcc::IfConfigEntry::BROADCAST) {
                 status = qcc::SetBroadcast(sockFd, true);
-                if (status != ER_OK) {
+                if (status != ER_OK && status != ER_NOT_IMPLEMENTED) {
                     QCC_LogError(status, ("LazyUpdateInterfaces: enable broadcast failed"));
                     continue;
                 }
@@ -1137,46 +1334,116 @@ void IpNameServiceImpl::LazyUpdateInterfaces(void)
         live.m_index = entries[i].m_index;
         live.m_sockFd = sockFd;
         live.m_event = new qcc::Event(sockFd, qcc::Event::IO_READ, false);
+
+        //
+        // Lazy update is called with the mutex taken, so this is safe here.
+        //
         m_liveInterfaces.push_back(live);
     }
 }
 
 QStatus IpNameServiceImpl::Enable(TransportMask transportMask,
                                   uint16_t reliableIPv4Port, uint16_t reliableIPv6Port,
-                                  uint16_t unreliableIPv4Port, uint16_t unreliableIPv6Port)
+                                  uint16_t unreliableIPv4Port, uint16_t unreliableIPv6Port,
+                                  bool enableReliableIPv4, bool enableReliableIPv6,
+                                  bool enableUnreliableIPv4, bool enableUnreliableIPv6)
 {
-    //
-    // Version zero of the name service uses a single port, m_port, that
-    // corresponds directly to the reliable IPv4 port of version one.  Version
-    // one admits the possibility of four ports.
-    //
-    // XXX These must be set on a per-transport basis.
-    //
-    m_port = m_reliableIPv4Port = reliableIPv4Port;
-    m_unreliableIPv4Port = unreliableIPv4Port;
-    m_reliableIPv6Port = reliableIPv6Port;
-    m_unreliableIPv6Port = reliableIPv6Port;
+    QCC_DbgHLPrintf(("IpNameServiceImpl::Enable(0x%x, %d., %d., %d., %d., %d, %d, %d, %d )", transportMask,
+                     reliableIPv4Port, reliableIPv6Port, unreliableIPv4Port, unreliableIPv6Port,
+                     enableReliableIPv4, enableReliableIPv6, enableUnreliableIPv4, enableUnreliableIPv6));
 
     //
-    // XXX This doesn't make sense now.  doDisable and doEnable are global across
-    // all transports, not for each transport.
+    // Exactly one bit must be set in a transport mask in order to identify the
+    // one transport (in the AllJoyn sense) that is making the request.
     //
-    if (m_reliableIPv4Port || m_unreliableIPv4Port || m_reliableIPv6Port || m_unreliableIPv6Port) {
-        //
-        // If a previous disable request has not yet been serviced, remove the
-        // request. Only the latest request must be serviced and that is this
-        // enable (since the port is non-zero).
-        //
+    if (CountOnes(transportMask) != 1) {
+        QCC_LogError(ER_BAD_TRANSPORT_MASK, ("IpNameServiceImpl::Enable(): Bad transport mask"));
+        return ER_BAD_TRANSPORT_MASK;
+    }
+
+    uint32_t i = IndexFromBit(transportMask);
+    assert(i < 16 && "IpNameServiceImpl::SetCallback(): Bad callback index");
+
+    //
+    // This is a bit non-intuitive.  We have to disable the name service (stop
+    // listening on the sockets for the multicast groups) to pass the Android
+    // Compatibility Test.  We have to make sure that if we are disabling the
+    // name service by removing its last advertisement, we leave ourselves up
+    // for long enough to get the last cancel advertised name out.
+    //
+    // We synchronize with the main run thread which will do that work by
+    // requesting it to enable or disable, and it figures out the right thing
+    // to do with respect to the advertised names.
+    //
+    // We keep track of what is going on with two variables:
+    //
+    //     <somethingWasEnabled> tells us if there was an enabled port somewhere
+    //         before we started.
+    //
+    //     <enabling> tells us if this operation is to enable or disable some
+    //         port.
+    //
+    bool somethingWasEnabled = false;
+    for (uint32_t j = 0; j < N_TRANSPORTS; ++j) {
+        if (m_enabledReliableIPv4[j] || m_enabledUnreliableIPv4[j] || m_enabledReliableIPv6[j] || m_enabledUnreliableIPv6[j]) {
+            somethingWasEnabled = true;
+        }
+    }
+
+    bool enabling = enableReliableIPv4 || enableUnreliableIPv4 || enableReliableIPv6 || enableUnreliableIPv6;
+
+    //
+    // If enabling is true, then we need to cancel any pending disables since
+    // the name service needs to be alive and we absolutely don't want to do a
+    // pending shutdown sequence if it is queued.
+    //
+    if (enabling) {
         m_doDisable = false;
-        m_doEnable = true;
-    } else {
+
         //
-        // If the previous enable request has not yet been serviced, remove the
-        // request. Only the latest request must be serviced and that is this
-        // disable (since the port is zero).
+        // If we weren't already enabled, then we certainly want to be so
+        // since we know we're going to add a port listener in a moment.
         //
+        if (somethingWasEnabled == false) {
+            m_doEnable = true;
+        }
+    }
+
+    m_reliableIPv4Port[i] = reliableIPv4Port;
+    m_unreliableIPv4Port[i] = unreliableIPv4Port;
+    m_reliableIPv6Port[i] = reliableIPv6Port;
+    m_unreliableIPv6Port[i] = reliableIPv6Port;
+
+    m_enabledReliableIPv4[i] = enableReliableIPv4;
+    m_enabledUnreliableIPv4[i] = enableUnreliableIPv4;
+    m_enabledReliableIPv6[i] = enableReliableIPv6;
+    m_enabledUnreliableIPv6[i] = enableUnreliableIPv6;
+    //
+    // We might be wanting to disable the name service depending on whether we
+    // end up disabling the last of the enabled ports.
+    //
+    bool somethingIsEnabled = false;
+    for (uint32_t j = 0; j < N_TRANSPORTS; ++j) {
+        if (m_enabledReliableIPv4[j] || m_enabledUnreliableIPv4[j] || m_enabledReliableIPv6[j] || m_enabledUnreliableIPv6[j]) {
+            somethingIsEnabled = true;
+        }
+    }
+
+    //
+    // If the end result of doing the operation above ends up that there are no
+    // longer any enabled ports, the name service definitely needs to end up
+    // disabled.  Therefore we need to cancel any any pending enable requests.
+    //
+    if (somethingIsEnabled == false) {
         m_doEnable = false;
-        m_doDisable = true;
+
+        //
+        // If we weren't already disabled, and we are then we certainly want to be so
+        // since we know we just deleted the  going to add a port listener in a moment.
+        //
+        if (somethingWasEnabled == true) {
+            m_doDisable = true;
+        }
     }
 
     m_forceLazyUpdate = true;
@@ -1189,17 +1456,40 @@ QStatus IpNameServiceImpl::Enabled(TransportMask transportMask,
                                    uint16_t& reliableIPv4Port, uint16_t& reliableIPv6Port,
                                    uint16_t& unreliableIPv4Port, uint16_t& unreliableIPv6Port)
 {
-    reliableIPv4Port = m_reliableIPv4Port;
-    reliableIPv6Port = 0;
-    unreliableIPv4Port = m_unreliableIPv4Port;
-    unreliableIPv4Port = 0;
+    QCC_DbgPrintf(("IpNameServiceImpl::Enabled()"));
+
+    //
+    // Exactly one bit must be set in a transport mask in order to identify the
+    // one transport (in the AllJoyn sense) that is making the request.
+    //
+    if (CountOnes(transportMask) != 1) {
+        QCC_LogError(ER_BAD_TRANSPORT_MASK, ("IpNameServiceImpl::Enable(): Bad transport mask"));
+        return ER_BAD_TRANSPORT_MASK;
+    }
+
+    uint32_t i = IndexFromBit(transportMask);
+    assert(i < 16 && "IpNameServiceImpl::SetCallback(): Bad callback index");
+
+    reliableIPv4Port = m_reliableIPv4Port[i];
+    unreliableIPv4Port = m_unreliableIPv4Port[i];
+    reliableIPv6Port = m_reliableIPv6Port[i];
+    unreliableIPv6Port = m_unreliableIPv6Port[i];
 
     return ER_OK;
 }
 
-QStatus IpNameServiceImpl::Locate(const qcc::String& wkn, LocatePolicy policy)
+QStatus IpNameServiceImpl::FindAdvertisedName(TransportMask transportMask, const qcc::String& wkn, LocatePolicy policy)
 {
-    QCC_DbgHLPrintf(("IpNameServiceImpl::Locate(): %s with policy %d", wkn.c_str(), policy));
+    QCC_DbgHLPrintf(("IpNameServiceImpl::FindAdvertisedName(0x%x, \"%s\", %d)", transportMask, wkn.c_str(), policy));
+
+    //
+    // Exactly one bit must be set in a transport mask in order to identify the
+    // one transport (in the AllJoyn sense) that is making the request.
+    //
+    if (CountOnes(transportMask) != 1) {
+        QCC_LogError(ER_BAD_TRANSPORT_MASK, ("IpNameServiceImpl::FindAdvertisedName(): Bad transport mask"));
+        return ER_BAD_TRANSPORT_MASK;
+    }
 
     //
     // Send a request to the network over our multicast channel, asking for
@@ -1228,8 +1518,18 @@ QStatus IpNameServiceImpl::Locate(const qcc::String& wkn, LocatePolicy policy)
         // of the UDP flag.
         //
         whoHas.SetVersion(0, 0);
+        whoHas.SetTransportMask(transportMask);
+
+        //
+        // We have to use some sneaky way to tell an in-the know version one
+        // client that the packet is from a version one client and that is
+        // through the setting of the UDP flag.  TCP transports are the only
+        // possibility for version zero packets and it always sets the TCP
+        // flag, of course.
+        //
         whoHas.SetTcpFlag(true);
         whoHas.SetUdpFlag(true);
+
         whoHas.SetIPv4Flag(true);
         whoHas.AddName(wkn);
 
@@ -1242,8 +1542,10 @@ QStatus IpNameServiceImpl::Locate(const qcc::String& wkn, LocatePolicy policy)
         // We may want to retransmit this request a few times depending on our
         // retry policy, so add it to the list of messages to retry.
         //
+        // printf("%s: m_mutex.Lock()\n", __FUNCTION__);
         m_mutex.Lock();
         m_retry.push_back(header);
+        // printf("%s: m_mutex.Unlock()\n", __FUNCTION__);
         m_mutex.Unlock();
 
         //
@@ -1260,9 +1562,10 @@ QStatus IpNameServiceImpl::Locate(const qcc::String& wkn, LocatePolicy policy)
 
         //
         // We understand all messages from version zero to version one, and we
-        // are sending a version one message;
+        // are sending a version one message.
         //
         whoHas.SetVersion(1, 1);
+        whoHas.SetTransportMask(transportMask);
         whoHas.AddName(wkn);
 
         Header header;
@@ -1274,8 +1577,10 @@ QStatus IpNameServiceImpl::Locate(const qcc::String& wkn, LocatePolicy policy)
         // We may want to retransmit this request a few times depending on our
         // retry policy, so add it to the list of messages to retry.
         //
+        // printf("%s: m_mutex.Lock()\n", __FUNCTION__);
         m_mutex.Lock();
         m_retry.push_back(header);
+        // printf("%s: m_mutex.Unlock()\n", __FUNCTION__);
         m_mutex.Unlock();
 
         //
@@ -1301,30 +1606,113 @@ void IpNameServiceImpl::SetCriticalParameters(
     m_retries = retries;
 }
 
-void IpNameServiceImpl::SetCallback(Callback<void, const qcc::String&, const qcc::String&, vector<qcc::String>&, uint8_t>* cb)
+QStatus IpNameServiceImpl::SetCallback(TransportMask transportMask,
+                                       Callback<void, const qcc::String&, const qcc::String&, vector<qcc::String>&, uint8_t>* cb)
 {
-    Callback<void, const qcc::String&, const qcc::String&, vector<qcc::String>&, uint8_t>*  goner = m_callback;
-
     QCC_DbgPrintf(("IpNameServiceImpl::SetCallback()"));
 
-    m_callback = NULL;
+    //
+    // Exactly one bit must be set in a transport mask in order to identify the
+    // one transport (in the AllJoyn sense) that is making the request.
+    //
+    if (CountOnes(transportMask) != 1) {
+        QCC_LogError(ER_BAD_TRANSPORT_MASK, ("IpNameServiceImpl::SetCallback(): Bad transport mask"));
+        return ER_BAD_TRANSPORT_MASK;
+    }
+
+    uint32_t i = IndexFromBit(transportMask);
+    assert(i < 16 && "IpNameServiceImpl::SetCallback(): Bad callback index");
+
+    // printf("%s: m_mutex.Lock()\n", __FUNCTION__);
+    m_mutex.Lock();
+    // Wait till the callback is in use.
+    while (m_protect_callback) {
+        m_mutex.Unlock();
+        qcc::Sleep(2);
+        m_mutex.Lock();
+    }
+
+    Callback<void, const qcc::String&, const qcc::String&, vector<qcc::String>&, uint8_t>*  goner = m_callback[i];
+    m_callback[i] = NULL;
     delete goner;
-    m_callback = cb;
+    m_callback[i] = cb;
+
+    // printf("%s: m_mutex.Unlock()\n", __FUNCTION__);
+    m_mutex.Unlock();
+
+    return ER_OK;
 }
 
-QStatus IpNameServiceImpl::AdvertiseName(TransportMask transportMask, const qcc::String& wkn)
+void IpNameServiceImpl::ClearCallbacks(void)
 {
-    QCC_DbgHLPrintf(("IpNameServiceImpl::AdvertiseName(): %s", wkn.c_str()));
+    QCC_DbgPrintf(("IpNameServiceImpl::ClearCallbacks()"));
+
+    // printf("%s: m_mutex.Lock()\n", __FUNCTION__);
+    m_mutex.Lock();
+    // Wait till the callback is in use.
+    while (m_protect_callback) {
+        m_mutex.Unlock();
+        qcc::Sleep(2);
+        m_mutex.Lock();
+    }
+
+    //
+    // Delete any callbacks that any users of this class may have set.
+    //
+    for (uint32_t i = 0; i < N_TRANSPORTS; ++i) {
+        Callback<void, const qcc::String&, const qcc::String&, vector<qcc::String>&, uint8_t>*  goner = m_callback[i];
+        m_callback[i] = NULL;
+        delete goner;
+    }
+
+    // printf("%s: m_mutex.Unlock()\n", __FUNCTION__);
+    m_mutex.Unlock();
+}
+
+size_t IpNameServiceImpl::NumAdvertisements(TransportMask transportMask)
+{
+    QCC_DbgPrintf(("IpNameServiceImpl::NumAdvertisements()"));
+
+    //
+    // Exactly one bit must be set in a transport mask in order to identify the
+    // one transport (in the AllJoyn sense) that is making the request.
+    //
+    if (CountOnes(transportMask) != 1) {
+        QCC_LogError(ER_BAD_TRANSPORT_MASK, ("IpNameServiceImpl::NumAdvertisements(): Bad transport mask"));
+        return 0;
+    }
+
+    uint32_t i = IndexFromBit(transportMask);
+    assert(i < 16 && "IpNameServiceImpl::SetCallback(): Bad callback index");
+
+    return m_advertised[i].size();
+}
+
+QStatus IpNameServiceImpl::AdvertiseName(TransportMask transportMask, const qcc::String& wkn, bool quietly)
+{
+    QCC_DbgHLPrintf(("IpNameServiceImpl::AdvertiseName(0x%x, \"%s\", %d)", transportMask, wkn.c_str(), quietly));
 
     vector<qcc::String> wknVector;
     wknVector.push_back(wkn);
 
-    return AdvertiseName(transportMask, wknVector);
+    return AdvertiseName(transportMask, wknVector, quietly);
 }
 
-QStatus IpNameServiceImpl::AdvertiseName(TransportMask transportMask, vector<qcc::String>& wkn)
+QStatus IpNameServiceImpl::AdvertiseName(TransportMask transportMask, vector<qcc::String>& wkn, bool quietly)
 {
-    QCC_DbgHLPrintf(("IpNameServiceImpl::AdvertiseName()"));
+    QCC_DbgHLPrintf(("IpNameServiceImpl::AdvertiseName(0x%x, 0x%p, %d)", transportMask, &wkn, quietly));
+
+    //
+    // Exactly one bit must be set in a transport mask in order to identify the
+    // one transport (in the AllJoyn sense) that is making the request.
+    //
+    if (CountOnes(transportMask) != 1) {
+        QCC_LogError(ER_BAD_TRANSPORT_MASK, ("IpNameServiceImpl::AdvertiseName(): Bad transport mask"));
+        return ER_BAD_TRANSPORT_MASK;
+    }
+
+    uint32_t transportIndex = IndexFromBit(transportMask);
+    assert(transportIndex < 16 && "IpNameServiceImpl::AdvertiseName(): Bad transport index");
 
     if (m_state != IMPL_RUNNING) {
         QCC_DbgPrintf(("IpNameServiceImpl::AdvertiseName(): Not IMPL_RUNNING"));
@@ -1336,43 +1724,82 @@ QStatus IpNameServiceImpl::AdvertiseName(TransportMask transportMask, vector<qcc
     // We are running short on toes, so don't shoot any more off by not being
     // thread-unaware.
     //
+    // printf("%s: m_mutex.Lock()\n", __FUNCTION__);
     m_mutex.Lock();
 
     //
     // Make a note to ourselves which services we are advertising so we can
     // respond to protocol questions in the future.  Only allow one entry per
-    // name.
+    // name.  We keep separate lists of quietly advertised names and actively
+    // advertised names since it makes it easy to decide which names go in
+    // periodic keep-alive advertisements.
     //
-    for (uint32_t i = 0; i < wkn.size(); ++i) {
-        list<qcc::String>::iterator j = find(m_advertised.begin(), m_advertised.end(), wkn[i]);
-        if (j == m_advertised.end()) {
-            m_advertised.push_back(wkn[i]);
-        } else {
-            //
-            // Nothing has changed, so don't bother.
-            //
-            QCC_DbgPrintf(("IpNameServiceImpl::AdvertiseName(): Duplicate advertisement"));
-            m_mutex.Unlock();
-            return ER_OK;
+    if (quietly) {
+        for (uint32_t i = 0; i < wkn.size(); ++i) {
+            list<qcc::String>::iterator j = find(m_advertised_quietly[transportIndex].begin(), m_advertised_quietly[transportIndex].end(), wkn[i]);
+            if (j == m_advertised_quietly[transportIndex].end()) {
+                m_advertised_quietly[transportIndex].push_back(wkn[i]);
+            } else {
+                //
+                // Nothing has changed, so don't bother.
+                //
+                QCC_DbgPrintf(("IpNameServiceImpl::AdvertiseName(): Duplicate advertisement"));
+                // printf("%s: m_mutex.Unlock()\n", __FUNCTION__);
+                m_mutex.Unlock();
+                return ER_OK;
+            }
+        }
+
+        //
+        // Keep the list sorted so we can easily distinguish a change in
+        // the content of the advertised names versus a change in the order of the
+        // names.
+        //
+        m_advertised_quietly[transportIndex].sort();
+
+        //
+        // Since we are advertising quietly, we need to quetly return without
+        // advertising the name, which would happen if we just fell out of the
+        // if-else.
+        //
+        // printf("%s: m_mutex.Unlock()\n", __FUNCTION__);
+        m_mutex.Unlock();
+        return ER_OK;
+    } else {
+        for (uint32_t i = 0; i < wkn.size(); ++i) {
+            list<qcc::String>::iterator j = find(m_advertised[transportIndex].begin(), m_advertised[transportIndex].end(), wkn[i]);
+            if (j == m_advertised[transportIndex].end()) {
+                m_advertised[transportIndex].push_back(wkn[i]);
+            } else {
+                //
+                // Nothing has changed, so don't bother.
+                //
+                QCC_DbgPrintf(("IpNameServiceImpl::AdvertiseName(): Duplicate advertisement"));
+
+                // printf("%s: m_mutex.Unlock()\n", __FUNCTION__);
+                m_mutex.Unlock();
+                return ER_OK;
+            }
+        }
+
+        //
+        // Keep the list sorted so we can easily distinguish a change in
+        // the content of the advertised names versus a change in the order of the
+        // names.
+        //
+        m_advertised[transportIndex].sort();
+
+        //
+        // If the advertisement retransmission timer is cleared, then set us
+        // up to retransmit.  This has to be done with the mutex locked since
+        // the main thread is playing with this value as well.
+        //
+        if (m_timer == 0) {
+            m_timer = m_tDuration;
         }
     }
 
-    //
-    // Keep the list sorted so we can easily distinguish a change in
-    // the content of the advertised names versus a change in the order of the
-    // names.
-    //
-    m_advertised.sort();
-
-    //
-    // If the advertisement retransmission timer is cleared, then set us
-    // up to retransmit.  This has to be done with the mutex locked since
-    // the main thread is playing with this value as well.
-    //
-    if (m_timer == 0) {
-        m_timer = m_tDuration;
-    }
-
+    // printf("%s: m_mutex.Unlock()\n", __FUNCTION__);
     m_mutex.Unlock();
 
     //
@@ -1398,12 +1825,24 @@ QStatus IpNameServiceImpl::AdvertiseName(TransportMask transportMask, vector<qcc
         // We understand all messages from version zero to version one, and we
         // are sending a version zero message.  The whole point of sending a
         // version zero message is that can be understood by down-level code
-        // so we can't use the new versioning scheme.  We have to use some
-        // sneaky way to tell an in-the know version one client that the
-        // packet is from a version one client and that is through the setting
-        // of the UDP flag.
+        // so we can't use the new versioning scheme.
         //
         isAt.SetVersion(0, 0);
+
+        //
+        // We don't actually send the transport mask in version zero packets
+        // but we make a note to ourselves to let us know on behalf ow what
+        // transport we will be sending.
+        //
+        isAt.SetTransportMask(transportMask);
+
+        //
+        // We have to use some sneaky way to tell an in-the know version one
+        // client that the packet is from a version one client and that is
+        // through the setting of the UDP flag.  TCP transports are the only
+        // possibility for version zero packets and it always sets the TCP
+        // flag, of course.
+        //
         isAt.SetTcpFlag(true);
         isAt.SetUdpFlag(true);
 
@@ -1419,10 +1858,12 @@ QStatus IpNameServiceImpl::AdvertiseName(TransportMask transportMask, vector<qcc
         isAt.SetCompleteFlag(true);
 
         //
-        // Set the port here.  When the message goes out a selected interface, the
-        // protocol handler will write out the addresses according to its rules.
+        // The only possibility for version zero is that the port is the
+        // reliable IPv4 port.  When the message goes out a selected interface,
+        // the protocol handler will write out the addresses according to its
+        // rules.
         //
-        isAt.SetPort(m_port);
+        isAt.SetPort(m_reliableIPv4Port[transportIndex]);
 
         //
         // Add the provided names to the is-at message that will be sent out on the
@@ -1443,15 +1884,15 @@ QStatus IpNameServiceImpl::AdvertiseName(TransportMask transportMask, vector<qcc
         header.AddAnswer(isAt);
 
         //
-        // We don't want allow the caller to advertise an unlimited number of names
-        // and consume all available network resources.  We expect Advertise() to
-        // typically be called once per advertised name, but since we allow a vector
-        // of names we need to limit that size somehow.  The easy way is to assume
-        // that all of the names are the maximum size and just limit based on the
-        // maximum NS packet size and the maximum name size of 256 bytes.  This,
-        // however, leaves just five names which seems too restrictive.  So, we do
-        // it the more time-consuming way and put together the message and then see
-        // if it's "too big."
+        // We don't want allow the caller to advertise an unlimited number of
+        // names and consume all available network resources.  We expect
+        // AdvertiseName() to typically be called once per advertised name, but
+        // since we allow a vector of names we need to limit that size somehow.
+        // The easy way is to assume that all of the names are the maximum size
+        // and just limit based on the maximum NS packet size and the maximum
+        // name size of 256 bytes.  This, however, leaves just five names which
+        // seems too restrictive.  So, we do it the more time-consuming way and
+        // put together the message and then see if it's "too big."
         //
         // This isn't terribly elegant, but we don't know the IP address(es) over
         // which the message will be sent.  These are added in the loop that
@@ -1468,7 +1909,7 @@ QStatus IpNameServiceImpl::AdvertiseName(TransportMask transportMask, vector<qcc
             //
             QueueProtocolMessage(header);
         } else {
-            QCC_LogError(ER_PACKET_TOO_LARGE, ("IpNameServiceImpl::Advertise(): Resulting NS message too large"));
+            QCC_LogError(ER_PACKET_TOO_LARGE, ("IpNameServiceImpl::AdvertiseName(): Resulting NS message too large"));
             return ER_PACKET_TOO_LARGE;
         }
     }
@@ -1484,22 +1925,24 @@ QStatus IpNameServiceImpl::AdvertiseName(TransportMask transportMask, vector<qcc
         // are sending a version one message;
         //
         isAt.SetVersion(1, 1);
+        isAt.SetTransportMask(transportMask);
 
         //
-        // Version one allows us to provide four possible endpoints.
-        // XXX FIXME These should be stored per-transport mask (16 possible).
+        // Version one allows us to provide four possible endpoints.  The
+        // address will be rewritten on the way out with the address of the
+        // appropriate interface.
         //
-        if (m_reliableIPv4Port) {
-            isAt.SetReliableIPv4(m_reliableIPv4Address, m_reliableIPv4Port);
+        if (m_reliableIPv4Port[transportIndex]) {
+            isAt.SetReliableIPv4("", m_reliableIPv4Port[transportIndex]);
         }
-        if (m_unreliableIPv4Port) {
-            isAt.SetUnreliableIPv4(m_unreliableIPv4Address, m_unreliableIPv4Port);
+        if (m_unreliableIPv4Port[transportIndex]) {
+            isAt.SetUnreliableIPv4("", m_unreliableIPv4Port[transportIndex]);
         }
-        if (m_reliableIPv6Port) {
-            isAt.SetReliableIPv6(m_reliableIPv6Address, m_reliableIPv6Port);
+        if (m_reliableIPv6Port[transportIndex]) {
+            isAt.SetReliableIPv6("", m_reliableIPv6Port[transportIndex]);
         }
-        if (m_unreliableIPv6Port) {
-            isAt.SetUnreliableIPv6(m_unreliableIPv6Address, m_unreliableIPv6Port);
+        if (m_unreliableIPv6Port[transportIndex]) {
+            isAt.SetUnreliableIPv6("", m_unreliableIPv6Port[transportIndex]);
         }
 
         //
@@ -1532,15 +1975,15 @@ QStatus IpNameServiceImpl::AdvertiseName(TransportMask transportMask, vector<qcc
         header.AddAnswer(isAt);
 
         //
-        // We don't want allow the caller to advertise an unlimited number of names
-        // and consume all available network resources.  We expect Advertise() to
-        // typically be called once per advertised name, but since we allow a vector
-        // of names we need to limit that size somehow.  The easy way is to assume
-        // that all of the names are the maximum size and just limit based on the
-        // maximum NS packet size and the maximum name size of 256 bytes.  This,
-        // however, leaves just five names which seems too restrictive.  So, we do
-        // it the more time-consuming way and put together the message and then see
-        // if it's "too big."
+        // We don't want allow the caller to advertise an unlimited number of
+        // names and consume all available network resources.  We expect
+        // AdvertiseName() to typically be called once per advertised name, but
+        // since we allow a vector of names we need to limit that size somehow.
+        // The easy way is to assume that all of the names are the maximum size
+        // and just limit based on the maximum NS packet size and the maximum
+        // name size of 256 bytes.  This, however, leaves just five names which
+        // seems too restrictive.  So, we do it the more time-consuming way and
+        // put together the message and then see if it's "too big."
         //
         // This isn't terribly elegant, but we don't know the IP address(es) over
         // which the message will be sent.  These are added in the loop that
@@ -1567,7 +2010,7 @@ QStatus IpNameServiceImpl::AdvertiseName(TransportMask transportMask, vector<qcc
 
 QStatus IpNameServiceImpl::CancelAdvertiseName(TransportMask transportMask, const qcc::String& wkn)
 {
-    QCC_DbgPrintf(("IpNameServiceImpl::CancelAdvertiseName(): %s", wkn.c_str()));
+    QCC_DbgPrintf(("IpNameServiceImpl::CancelAdvertiseName(0x%x, \"%s\")", transportMask, wkn.c_str()));
 
     vector<qcc::String> wknVector;
     wknVector.push_back(wkn);
@@ -1577,7 +2020,19 @@ QStatus IpNameServiceImpl::CancelAdvertiseName(TransportMask transportMask, cons
 
 QStatus IpNameServiceImpl::CancelAdvertiseName(TransportMask transportMask, vector<qcc::String>& wkn)
 {
-    QCC_DbgPrintf(("IpNameServiceImpl::CancelAdvertiseName()"));
+    QCC_DbgPrintf(("IpNameServiceImpl::CancelAdvertiseName(0x%x, 0x%p)", transportMask, &wkn));
+
+    //
+    // Exactly one bit must be set in a transport mask in order to identify the
+    // one transport (in the AllJoyn sense) that is making the request.
+    //
+    if (CountOnes(transportMask) != 1) {
+        QCC_LogError(ER_BAD_TRANSPORT_MASK, ("IpNameServiceImpl::CancelAdvertiseName(): Bad transport mask"));
+        return ER_BAD_TRANSPORT_MASK;
+    }
+
+    uint32_t transportIndex = IndexFromBit(transportMask);
+    assert(transportIndex < 16 && "IpNameServiceImpl::CancelAdvertiseName(): Bad transport index");
 
     if (m_state != IMPL_RUNNING) {
         QCC_DbgPrintf(("IpNameServiceImpl::CancelAdvertiseName(): Not IMPL_RUNNING"));
@@ -1589,6 +2044,7 @@ QStatus IpNameServiceImpl::CancelAdvertiseName(TransportMask transportMask, vect
     // We are running short on toes, so don't shoot any more off by not being
     // thread-unaware.
     //
+    // printf("%s: m_mutex.Lock()\n", __FUNCTION__);
     m_mutex.Lock();
 
     //
@@ -1596,27 +2052,49 @@ QStatus IpNameServiceImpl::CancelAdvertiseName(TransportMask transportMask, vect
     //
     bool changed = false;
 
+    //
+    // We cancel advertisements in either the quietly or actively advertised
+    // lists through this method.  Note that it is only actively advertised
+    // names that have changes in status reflected out on the network.  The
+    // variable <changed> drives this network operation and so <changed> is not
+    // set in the quietly advertised list even though the list was changed.
+    //
     for (uint32_t i = 0; i < wkn.size(); ++i) {
-        list<qcc::String>::iterator j = find(m_advertised.begin(), m_advertised.end(), wkn[i]);
-        if (j != m_advertised.end()) {
-            m_advertised.erase(j);
+        list<qcc::String>::iterator j = find(m_advertised[transportIndex].begin(), m_advertised[transportIndex].end(), wkn[i]);
+        if (j != m_advertised[transportIndex].end()) {
+            m_advertised[transportIndex].erase(j);
             changed = true;
+        }
+
+        list<qcc::String>::iterator k = find(m_advertised_quietly[transportIndex].begin(), m_advertised_quietly[transportIndex].end(), wkn[i]);
+        if (k != m_advertised_quietly[transportIndex].end()) {
+            m_advertised_quietly[transportIndex].erase(k);
         }
     }
 
     //
     // If we have no more advertisements, there is no need to repeatedly state
     // this so turn off the retransmit timer.  The main thread is playing with
-    // this number too, so this must be done with the mutex locked.
+    // this number too, so this must be done with the mutex locked.  Note that
+    // the timer only reflects the presence of active advertisements.
     //
-    if (m_advertised.size() == 0) {
+    bool activeAdvertisements = false;
+    for (uint32_t i = 0; i < N_TRANSPORTS; ++i) {
+        if (m_advertised[i].size()) {
+            activeAdvertisements = true;
+        }
+    }
+
+    if (activeAdvertisements == false) {
         m_timer = 0;
     }
 
+    // printf("%s: m_mutex.Unlock()\n", __FUNCTION__);
     m_mutex.Unlock();
 
     //
-    // If we didn't actually make a change, just return.
+    // If we didn't actually make a change that needs to be sent out on the
+    // network, just return.
     //
     if (changed == false) {
         return ER_OK;
@@ -1652,6 +2130,21 @@ QStatus IpNameServiceImpl::CancelAdvertiseName(TransportMask transportMask, vect
         // of the UDP flag.
         //
         isAt.SetVersion(0, 0);
+
+        //
+        // We don't actually send the transport mask in version zero packets
+        // but we make a note to ourselves to let us know on behalf ow what
+        // transport we will be sending.
+        //
+        isAt.SetTransportMask(transportMask);
+
+        //
+        // We have to use some sneaky way to tell an in-the know version one
+        // client that the packet is from a version one client and that is
+        // through the setting of the UDP flag.  TCP transports are the only
+        // possibility for version zero packets and it always sets the TCP
+        // flag, of course.
+        //
         isAt.SetTcpFlag(true);
         isAt.SetUdpFlag(true);
 
@@ -1661,10 +2154,11 @@ QStatus IpNameServiceImpl::CancelAdvertiseName(TransportMask transportMask, vect
         isAt.SetGuid(m_guid);
 
         //
-        // Set the port here.  When the message goes out a selected interface, the
+        // The only possibility in version zero is that the port is the reliable
+        // IPv4 port.  When the message goes out a selected interface, the
         // protocol handler will write out the addresses according to its rules.
         //
-        isAt.SetPort(m_port);
+        isAt.SetPort(m_reliableIPv4Port[transportIndex]);
 
         //
         // Copy the names we are withdrawing the advertisement for into the
@@ -1679,7 +2173,7 @@ QStatus IpNameServiceImpl::CancelAdvertiseName(TransportMask transportMask, vect
         // withdrawing all of the advertisements.  If the complete flag is
         // not set, we have some advertisements remaining.
         //
-        if (m_advertised.size() == 0) {
+        if (m_advertised[transportIndex].size() == 0) {
             isAt.SetCompleteFlag(true);
         }
 
@@ -1720,20 +2214,27 @@ QStatus IpNameServiceImpl::CancelAdvertiseName(TransportMask transportMask, vect
         isAt.SetVersion(1, 1);
 
         //
-        // Version one allows us to provide four possible endpoints.
-        // XXX FIXME These should be stored per-transport mask (16 possible).
+        // Tell the other side what transport is no longer advertising these
+        // names.
         //
-        if (m_reliableIPv4Port) {
-            isAt.SetReliableIPv4(m_reliableIPv4Address, m_reliableIPv4Port);
+        isAt.SetTransportMask(transportMask);
+
+        //
+        // Version one allows us to provide four possible endpoints.  The
+        // address will be rewritten on the way out with the address of the
+        // appropriate interface.
+        //
+        if (m_reliableIPv4Port[transportIndex]) {
+            isAt.SetReliableIPv4("", m_reliableIPv4Port[transportIndex]);
         }
-        if (m_unreliableIPv4Port) {
-            isAt.SetUnreliableIPv4(m_unreliableIPv4Address, m_unreliableIPv4Port);
+        if (m_unreliableIPv4Port[transportIndex]) {
+            isAt.SetUnreliableIPv4("", m_unreliableIPv4Port[transportIndex]);
         }
-        if (m_reliableIPv6Port) {
-            isAt.SetReliableIPv6(m_reliableIPv6Address, m_reliableIPv6Port);
+        if (m_reliableIPv6Port[transportIndex]) {
+            isAt.SetReliableIPv6("", m_reliableIPv6Port[transportIndex]);
         }
-        if (m_unreliableIPv6Port) {
-            isAt.SetUnreliableIPv6(m_unreliableIPv6Address, m_unreliableIPv6Port);
+        if (m_unreliableIPv6Port[transportIndex]) {
+            isAt.SetUnreliableIPv6("", m_unreliableIPv6Port[transportIndex]);
         }
 
         //
@@ -1754,7 +2255,7 @@ QStatus IpNameServiceImpl::CancelAdvertiseName(TransportMask transportMask, vect
         // withdrawing all of the advertisements.  If the complete flag is
         // not set, we have some advertisements remaining.
         //
-        if (m_advertised.size() == 0) {
+        if (m_advertised[transportIndex].size() == 0) {
             isAt.SetCompleteFlag(true);
         }
 
@@ -1781,13 +2282,41 @@ QStatus IpNameServiceImpl::CancelAdvertiseName(TransportMask transportMask, vect
     return ER_OK;
 }
 
+QStatus IpNameServiceImpl::OnProcSuspend()
+{
+    if (!m_isProcSuspending) {
+        m_isProcSuspending = true;
+        m_forceLazyUpdate = true;
+        m_wakeEvent.SetEvent();
+    }
+    return ER_OK;
+}
+
+QStatus IpNameServiceImpl::OnProcResume()
+{
+    if (m_isProcSuspending) {
+        m_isProcSuspending = false;
+        m_forceLazyUpdate = true;
+        m_wakeEvent.SetEvent();
+    }
+    return ER_OK;
+}
+
 void IpNameServiceImpl::QueueProtocolMessage(Header& header)
 {
+    // Maximum number of IpNameService protocol messages that can be queued.
+    static const size_t MAX_IPNS_MESSAGES = 50;
     QCC_DbgPrintf(("IpNameServiceImpl::QueueProtocolMessage()"));
 
+    // printf("%s: m_mutex.Lock()\n", __FUNCTION__);
     m_mutex.Lock();
+    if (m_outbound.size() > MAX_IPNS_MESSAGES) {
+        m_mutex.Unlock();
+        return;
+    }
     m_outbound.push_back(header);
     m_wakeEvent.SetEvent();
+    // printf("%s: m_mutex.Unlock()\n", __FUNCTION__);
     m_mutex.Unlock();
 }
 
@@ -1884,27 +2413,11 @@ void IpNameServiceImpl::SendProtocolMessage(
     uint32_t interfaceAddressPrefixLen,
     uint32_t flags,
     bool sockFdIsIPv4,
-    Header& header)
+    Header& header,
+    uint32_t interfaceIndex)
 {
-    QCC_DbgHLPrintf(("IpNameServiceImpl::SendProtocolMessage()"));
+    QCC_DbgPrintf(("IpNameServiceImpl::SendProtocolMessage()"));
 
-    //
-    // Legacy 802.11 MACs do not do backoff and retransmission of packets
-    // destined for multicast addresses.  Therefore if there is a collision
-    // on the air, a multicast packet will be silently dropped.  We get
-    // no indication of this at all up at the Socket level.  When a remote
-    // daemon makes a WhoHas request, we have to be very careful about
-    // ensuring that all other daemons on the net don't try to respond at
-    // the same time.  That would mean that all responses could result in
-    // collisions and all responses would be lost.  We delay a short
-    // random time before sending anything to avoid the thundering herd.
-    //
-    // This also works to limit the number of name service messages that
-    // can be sent out on the network for any given amount of time; which
-    // is good for preventing our users from trying to advertise zillions
-    // of names and tie up the net.
-    //
-    qcc::Sleep(rand() % 128);
 
 #if HAPPY_WANDERER
     if (Wander() == false) {
@@ -1929,14 +2442,78 @@ void IpNameServiceImpl::SendProtocolMessage(
     uint8_t* buffer = new uint8_t[size];
     header.Serialize(buffer);
 
+    size_t sent;
+
     //
+    // We have the concept of a quiet advertisement which means that we don't
+    // actively send out is-at packets announcing that we have corresponding
+    // well-known names.  We don't announce them gratuitously, but we do respond
+    // to queries on the names we are quietly advertising.  With quiet
+    // advertisements come quiet responses.  This means that we don't yell our
+    // answers over IP multicast, but we politely and quietly respond over
+    // unicast.
+    //
+    // So the first thing to do is to decide whether or not we need to respond
+    // quietly or over the multicast channel.  If this protocol message corresponds
+    // to a quiet advertisement, the destination address in the header will have
+    // been set and we can just respond directly to that address and bail.
+    //
+    // One complication is that the name service wants to discover all possible
+    // interfaces and send all advertisements out all interfaces over all
+    // flavors (IPv4 and IPv6) and be completely in control of routing.  In the
+    // case of quiet responses we only want to send out responses when the
+    // flavor of the address and socket match, and we only want to send messages
+    // out on the network number on which the advertisement came in.  Rather
+    // than fight with the natural inclination of the bulk of the code, we just
+    // quickly open a new socket and let the system route the message out in its
+    // usual way.
+    //
+    // This is a bit of a hack, but then again, this is an experimental change
+    // as of now.
+    //
+    if (header.DestinationSet()) {
+        QStatus status = ER_OK;
+        qcc::IPEndpoint destination = header.GetDestination();
+        qcc::AddressFamily family = destination.addr.IsIPv4() ? qcc::QCC_AF_INET : qcc::QCC_AF_INET6;
+
+        if (family == qcc::QCC_AF_INET && m_ipv4QuietSockFd == -1) {
+            status = qcc::Socket(family, qcc::QCC_SOCK_DGRAM, m_ipv4QuietSockFd);
+        }
+
+        if (family == qcc::QCC_AF_INET6 && m_ipv6QuietSockFd == -1) {
+            status = qcc::Socket(family, qcc::QCC_SOCK_DGRAM, m_ipv6QuietSockFd);
+        }
+
+        if (status != ER_OK) {
+            QCC_LogError(status, ("IpNameServiceImpl::SendProtocolMessage(): Socket() failed: %d - %s", qcc::GetLastError(), qcc::GetLastErrorString().c_str()));
+        }
+
+        if (status == ER_OK) {
+            QCC_DbgHLPrintf(("IpNameServiceImpl::SendProtocolMessage(): Sending quietly to \"%s\" over \"%s\"", destination.ToString().c_str(), m_liveInterfaces[interfaceIndex].m_interfaceName.c_str()));
+
+            if (family == qcc::QCC_AF_INET) {
+                status = qcc::SendTo(m_ipv4QuietSockFd, destination.addr, destination.port, buffer, size, sent);
+            } else {
+                status = qcc::SendTo(m_ipv6QuietSockFd, destination.addr, destination.port, buffer, size, sent);
+            }
+        }
+
+        if (status != ER_OK) {
+            QCC_LogError(status, ("IpNameServiceImpl::SendProtocolMessage(): Error quietly sending to \"%s\"", destination.ToString().c_str()));
+        }
+
+        delete [] buffer;
+        return;
+    }
+
+    //
+    // Since we have fallen through to here,
     // Now it's time to send the packets.  Packets is plural since we will try
     // to get our name service information across to peers in as many ways as is
     // reasonably possible since it turns out that discovery is a weak link in
     // the system.  This means we will try broadcast and IPv6 multicast whenever
     // possible.
     //
-    size_t sent;
     if (sockFdIsIPv4) {
         //
         // If the underlying interface told us that it suported multicast, send
@@ -1949,20 +2526,22 @@ void IpNameServiceImpl::SendProtocolMessage(
 #if WORKAROUND_2_3_BUG
 
             if (msgVersion == 0) {
-                QCC_DbgPrintf(("IpNameServiceImpl::SendProtocolMessage():  Sending to IPv4 Site Administered multicast group"));
                 qcc::IPAddress ipv4SiteAdminMulticast(IPV4_MULTICAST_GROUP);
+                QCC_DbgHLPrintf(("IpNameServiceImpl::SendProtocolMessage():  Sending actively to \"%s\" over \"%s\"",
+                                 ipv4SiteAdminMulticast.ToString().c_str(), m_liveInterfaces[interfaceIndex].m_interfaceName.c_str()));
                 QStatus status = qcc::SendTo(sockFd, ipv4SiteAdminMulticast, MULTICAST_PORT, buffer, size, sent);
                 if (status != ER_OK) {
-                    QCC_LogError(ER_FAIL, ("IpNameServiceImpl::SendProtocolMessage():  Error sending to IPv4 Site Administered multicast group"));
+                    QCC_LogError(status, ("IpNameServiceImpl::SendProtocolMessage():  Error sending to IPv4 Site Administered multicast group"));
                 }
             }
 #endif
 
-            QCC_DbgPrintf(("IpNameServiceImpl::SendProtocolMessage():  Sending to IPv4 Local Network Control Block multicast group"));
             qcc::IPAddress ipv4LocalMulticast(IPV4_ALLJOYN_MULTICAST_GROUP);
+            QCC_DbgHLPrintf(("IpNameServiceImpl::SendProtocolMessage():  Sending actively to \"%s\" over \"%s\"",
+                             ipv4LocalMulticast.ToString().c_str(), m_liveInterfaces[interfaceIndex].m_interfaceName.c_str()));
             QStatus status = qcc::SendTo(sockFd, ipv4LocalMulticast, MULTICAST_PORT, buffer, size, sent);
             if (status != ER_OK) {
-                QCC_LogError(ER_FAIL, ("IpNameServiceImpl::SendProtocolMessage():  Error sending to IPv4 Local Network Control Block multicast group"));
+                QCC_LogError(status, ("IpNameServiceImpl::SendProtocolMessage():  Error sending to IPv4 Local Network Control Block multicast group"));
             }
         }
 #endif
@@ -2006,9 +2585,8 @@ void IpNameServiceImpl::SendProtocolMessage(
                 //
                 uint32_t addr = (interfaceAddress.GetIPv4AddressCPUOrder() & mask) | ~mask;
                 qcc::IPAddress ipv4Broadcast(addr);
-                QCC_DbgPrintf(("IpNameServiceImpl::SendProtocolMessage():  Sending to subnet directed broadcast address %s",
-                               ipv4Broadcast.ToString().c_str()));
-
+                QCC_DbgHLPrintf(("IpNameServiceImpl::SendProtocolMessage():  Sending actively to \"%s\" over \"%s\"",
+                                 ipv4Broadcast.ToString().c_str(), m_liveInterfaces[interfaceIndex].m_interfaceName.c_str()));
                 QStatus status = qcc::SendTo(sockFd, ipv4Broadcast, BROADCAST_PORT, buffer, size, sent);
                 if (status != ER_OK) {
                     QCC_LogError(ER_FAIL, ("IpNameServiceImpl::SendProtocolMessage():  Error sending to IPv4 (broadcast)"));
@@ -2025,20 +2603,23 @@ void IpNameServiceImpl::SendProtocolMessage(
 #if WORKAROUND_2_3_BUG
 
             if (msgVersion == 0) {
-                QCC_DbgPrintf(("IpNameServiceImpl::SendProtocolMessage():  Sending to IPv6 Site Administered multicast group"));
                 qcc::IPAddress ipv6SiteAdmin(IPV6_MULTICAST_GROUP);
+                QCC_DbgHLPrintf(("IpNameServiceImpl::SendProtocolMessage():  Sending actively to \"%s\" over \"%s\"",
+                                 ipv6SiteAdmin.ToString().c_str(), m_liveInterfaces[interfaceIndex].m_interfaceName.c_str()));
                 QStatus status = qcc::SendTo(sockFd, ipv6SiteAdmin, MULTICAST_PORT, buffer, size, sent);
                 if (status != ER_OK) {
-                    QCC_LogError(ER_FAIL, ("IpNameServiceImpl::SendProtocolMessage():  Error sending to IPv6 Site Administered multicast group "));
+                    QCC_LogError(status, ("IpNameServiceImpl::SendProtocolMessage():  Error sending to IPv6 Site Administered multicast group "));
                 }
             }
+
 #endif
 
-            QCC_DbgPrintf(("IpNameServiceImpl::SendProtocolMessage():  Sending to IPv6 Link-Local Scope multicast group"));
             qcc::IPAddress ipv6AllJoyn(IPV6_ALLJOYN_MULTICAST_GROUP);
+            QCC_DbgHLPrintf(("IpNameServiceImpl::SendProtocolMessage():  Sending actively to \"%s\" over \"%s\"",
+                             ipv6AllJoyn.ToString().c_str(), m_liveInterfaces[interfaceIndex].m_interfaceName.c_str()));
             QStatus status = qcc::SendTo(sockFd, ipv6AllJoyn, MULTICAST_PORT, buffer, size, sent);
             if (status != ER_OK) {
-                QCC_LogError(ER_FAIL, ("IpNameServiceImpl::SendProtocolMessage():  Error sending to IPv6 Link-Local Scope multicast group "));
+                QCC_LogError(status, ("IpNameServiceImpl::SendProtocolMessage():  Error sending to IPv6 Link-Local Scope multicast group "));
             }
         }
     }
@@ -2046,11 +2627,648 @@ void IpNameServiceImpl::SendProtocolMessage(
     delete [] buffer;
 }
 
+bool IpNameServiceImpl::InterfaceRequested(uint32_t transportIndex, uint32_t liveIndex)
+{
+    QCC_DbgPrintf(("IpNameServiceImpl::InterfaceRequested()"));
+
+    //
+    // Look for the wildcard condition (any interface) and take into account
+    // that <any> doesn't mean P2P on Android.
+    //
+#if defined(QCC_OS_ANDROID)
+    if (m_any[transportIndex] && m_liveInterfaces[liveIndex].m_interfaceName.find("p2p") == qcc::String::npos) {
+        QCC_DbgPrintf(("IpNameServiceImpl::InterfaceRequested(): Interface \"%s\" approved.", m_liveInterfaces[liveIndex].m_interfaceName.c_str()));
+        return true;
+    }
+#else
+    if (m_any[transportIndex]) {
+        QCC_DbgPrintf(("IpNameServiceImpl::InterfaceRequested(): Interface \"%s\" approved.", m_liveInterfaces[liveIndex].m_interfaceName.c_str()));
+        return true;
+    }
+#endif
+
+    //
+    // Now, the question is whether or not the current interface as indicated by
+    // the interface name is on the list of requested interfaces for the
+    // transport mask found in the message.  If it is not, we must not send this
+    // message out the current interface.
+    //
+    for (uint32_t i = 0; i < m_requestedInterfaces[transportIndex].size(); ++i) {
+        if (m_requestedInterfaces[transportIndex][i].m_interfaceName == m_liveInterfaces[liveIndex].m_interfaceName) {
+            QCC_DbgPrintf(("IpNameServiceImpl::InterfaceRequested(): Interface \"%s\" approved.", m_liveInterfaces[liveIndex].m_interfaceName.c_str()));
+            return true;
+        }
+    }
+
+    return false;
+}
+
+void IpNameServiceImpl::RewriteVersionSpecific(
+    uint32_t msgVersion,
+    IsAt* isAt,
+    bool haveIPv4address, qcc::IPAddress ipv4address,
+    bool haveIPv6address, qcc::IPAddress ipv6address)
+{
+    QCC_DbgPrintf(("IpNameServiceImpl::RewriteVersionSpecific()"));
+
+    //
+    // We're modifying answsers in-place so clear any state we might have
+    // previosly added.
+    //
+    isAt->ClearIPv4();
+    isAt->ClearIPv6();
+    isAt->ClearReliableIPv4();
+    isAt->ClearUnreliableIPv4();
+    isAt->ClearReliableIPv6();
+    isAt->ClearUnreliableIPv6();
+
+    switch (msgVersion) {
+    case 0:
+        QCC_DbgPrintf(("IpNameServiceImpl::RewriteVersionSpecific(): Answer gets version zero"));
+
+        isAt->SetVersion(0, 0);
+        isAt->SetTcpFlag(true);
+
+        //
+        // Remember that we must sneak in the fact that we are a post-zero name
+        // service by the old "setting the UDP flag" trick.
+        //
+        isAt->SetUdpFlag(true);
+
+        //
+        // For version zero, the name service was an integral part of the TCP
+        // transport.  Because of this, we know implicitly that the only kind of
+        // address supported was the reliable IPv4 address.  This means we just
+        // need to set the IPv4 address.
+        //
+        if (haveIPv4address) {
+            isAt->SetIPv4(ipv4address.ToString());
+        }
+        break;
+
+    case 1:
+    {
+        QCC_DbgPrintf(("IpNameServiceImpl::RewriteVersionSpecific(): Answer gets version one"));
+
+        isAt->SetVersion(1, 1);
+
+        uint32_t transportIndex = IndexFromBit(isAt->GetTransportMask());
+        assert(transportIndex < 16 && "IpNameServiceImpl::RewriteVersionSpecific(): Bad transport index in messageg");
+
+        //
+        // Now we can write the various addresses into the
+        // packet if they are called for.
+        //
+        if (haveIPv4address && m_reliableIPv4Port[transportIndex]) {
+            isAt->SetReliableIPv4(ipv4address.ToString(), m_reliableIPv4Port[transportIndex]);
+        }
+        if (haveIPv4address && m_unreliableIPv4Port[transportIndex]) {
+            isAt->SetUnreliableIPv4(ipv4address.ToString(), m_unreliableIPv4Port[transportIndex]);
+        }
+        if (haveIPv6address && m_reliableIPv6Port[transportIndex]) {
+            isAt->SetReliableIPv6(ipv6address.ToString(), m_reliableIPv6Port[transportIndex]);
+        }
+        if (haveIPv6address && m_unreliableIPv6Port[transportIndex]) {
+            isAt->SetUnreliableIPv6(ipv6address.ToString(), m_unreliableIPv6Port[transportIndex]);
+        }
+        break;
+    }
+
+    default:
+        assert(false && "IpNameServiceImpl::RewriteVersionSpecific(): Bad message version");
+        break;
+    }
+}
+
+bool IpNameServiceImpl::SameNetwork(uint32_t interfaceAddressPrefixLen, qcc::IPAddress addressA, qcc::IPAddress addressB)
+{
+    QCC_DbgPrintf(("IpNameServiceImpl::SameNetwork(%d, \"%s\", \"%s\")", interfaceAddressPrefixLen,
+                   addressA.ToString().c_str(), addressB.ToString().c_str()));
+
+    //
+    // If there was a problem getting the IP address prefix length, it will come
+    // in as -1.  In this case, we can't determine what part of the addresses
+    // are network number so we don't try.
+    //
+    if (interfaceAddressPrefixLen == static_cast<uint32_t>(-1)) {
+        QCC_LogError(ER_FAIL, ("IpNameServiceImpl::SameNetwork(): Bad network prefix"));
+        return false;
+    }
+
+    if (addressA.IsIPv6()) {
+        if (addressB.IsIPv4()) {
+            QCC_DbgPrintf(("IpNameServiceImpl::SameNetwork(): Network families are different"));
+            return false;
+        }
+
+        if (interfaceAddressPrefixLen > 128) {
+            QCC_LogError(ER_FAIL, ("IpNameServiceImpl::SameNetwork(): Bad IPv6 network prefix"));
+            return false;
+        }
+
+        uint8_t addrA[qcc::IPAddress::IPv6_SIZE];
+        addressA.RenderIPv6Binary(addrA, qcc::IPAddress::IPv6_SIZE);
+        uint8_t addrB[qcc::IPAddress::IPv6_SIZE];
+        addressB.RenderIPv6Binary(addrB, qcc::IPAddress::IPv6_SIZE);
+
+        uint32_t nBytes = interfaceAddressPrefixLen / 8;
+        for (uint32_t i = 0; i < nBytes; ++i) {
+            if (addrA[i] != addrB[i]) {
+                QCC_DbgPrintf(("IpNameServiceImpl::SameNetwork(): IPv6 networks are different"));
+                return false;
+            }
+        }
+
+        uint32_t nBits = interfaceAddressPrefixLen % 8;
+        uint8_t mask = 0;
+        for (uint32_t i = 0; i < nBits; ++i) {
+            mask >>= 1;
+            mask |= 0x80;
+        }
+
+        if ((addrA[nBytes] & mask) == (addrB[nBytes] & mask)) {
+            QCC_DbgPrintf(("IpNameServiceImpl::SameNetwork(): IPv6 networks are the same"));
+            return true;
+        } else {
+            QCC_DbgPrintf(("IpNameServiceImpl::SameNetwork(): IPv6 networks are different"));
+            return false;
+        }
+    } else if (addressA.IsIPv4()) {
+        if (addressB.IsIPv6()) {
+            QCC_DbgPrintf(("IpNameServiceImpl::SameNetwork(): Network families are different"));
+            return false;
+        }
+
+        if (interfaceAddressPrefixLen > 32) {
+            QCC_LogError(ER_FAIL, ("IpNameServiceImpl::SameNetwork(): Bad IPv4 network prefix"));
+            return false;
+        }
+
+        //
+        // Create a netmask with a one in the leading bits for each position
+        // implied by the prefix length.
+        //
+        uint32_t mask = 0;
+        for (uint32_t i = 0; i < interfaceAddressPrefixLen; ++i) {
+            mask >>= 1;
+            mask |= 0x80000000;
+        }
+
+        //
+        // The subnet directed broadcast address is the address part of the
+        // interface address (defined by the mask) with the rest of the bits
+        // set to one.
+        //
+        uint32_t addrA = (addressA.GetIPv4AddressCPUOrder() & mask);
+        uint32_t addrB = (addressB.GetIPv4AddressCPUOrder() & mask);
+
+        //
+        // If the masked off network bits are the same, the two addresses belong
+        // to the same network.
+        //
+        if (addrA == addrB) {
+            QCC_DbgPrintf(("IpNameServiceImpl::SameNetwork(): IPv4 networks are the same"));
+            return true;
+        } else {
+            QCC_DbgPrintf(("IpNameServiceImpl::SameNetwork(): IPv4 networks are different"));
+            return false;
+        }
+    }
+
+    assert(false && "IpNameServiceImpl::SameNetwork(): Not IPv4 or IPv6?");
+    return false;
+}
+
+void IpNameServiceImpl::SendOutboundMessageQuietly(Header& header)
+{
+    QCC_DbgPrintf(("IpNameServiceImpl::SendOutboundMessageQuietly()"));
+
+    //
+    // Sending messages quietly is a "new thing" so we don't bother to send
+    // down-version messages quietly since nobody will have a need for them.
+    //
+    uint32_t nsVersion, msgVersion;
+    header.GetVersion(nsVersion, msgVersion);
+    if (msgVersion == 0) {
+        QCC_DbgPrintf(("IpNameServiceImpl::SendOutboundMessageQuietly(): Down-version message ignored"));
+        return;
+    }
+
+    //
+    // If we are doing a quiet response, we'd better have a destination address
+    // to use.
+    //
+    assert(header.DestinationSet() && "IpNameServiceImpl::SendOutboundMessageQuietly(): No destination IP address");
+    qcc::IPEndpoint destination = header.GetDestination();
+
+    //
+    // We have a destination address for the message which came ultimately from
+    // the recvfrom that received the who-has message that drove the process
+    // that got us here.  Someone figured out how to send us this message, and
+    // we already figured out that we have an advertisement that matches that
+    // message, but are we sure that we are allowed to send a response out the
+    // interface specified by the network part of the destination address?
+    //
+    // Well, we have obviously opened the interface over which the message was
+    // received or it would not have been received; so *some* transport has
+    // opened that interface.  The question now is, was it the interface that
+    // advertised the name that opened the interface over which we received the
+    // who-has that caused us to respond?  It could be that transport A opened
+    // the interface, but transport B advertised the name.  the right place to
+    // do this check is up when the name was first received since we may have a
+    // collection of names here and we aren't really sure which one of those
+    // corresponds to the original request, so we simply assume that the right
+    // thing to do was done and we just send the message on out the interface
+    // corresponding to the destination address.
+    //
+    // Now, when higher level code queues up messages for us to send, it doesn't
+    // know to what interfaces we will eventually send the messages, and
+    // therefore what IP addresses we will be need to send as the contact
+    // addresses in the messages.  We expect our transport listeners to be
+    // listening to the appropriate INADDR_ANY address, and that they are
+    // relying on us to get the IP addressing information of the various
+    // networks we are talking to correct when we send out address and port
+    // information.  What this means is that we are going to have to rewrite the
+    // correct addresses into our is-at messages on the fly as we prepare to
+    // send them out.
+    //
+    // So we need to walk the list of live interfaces and figure out which one
+    // corresponds to the network part of the destination address.
+    //
+    for (uint32_t i = 0; (m_state == IMPL_RUNNING) && (i < m_liveInterfaces.size()); ++i) {
+        QCC_DbgPrintf(("IpNameServiceImpl::SendOutboundMessageQuetly(): Checking out live interface %d. (\"%s\")",
+                       i, m_liveInterfaces[i].m_interfaceName.c_str()));
+
+        //
+        // Don't bother to do anything if the socket FD isn't initialized, since
+        // we most likely couldn't have actually received this message over that
+        // socket (unless we're in a transient state) and so we shouldn't send
+        // it out that interface.
+        //
+        if (m_liveInterfaces[i].m_sockFd == -1) {
+            QCC_DbgPrintf(("IpNameServiceImpl::SendOutboundMessageQuietly(): Interface %d. is not live", i));
+            continue;
+        }
+
+        QCC_DbgPrintf(("IpNameServiceImpl::SendOutboundMessageQuietly(): Interface %d. is live", i));
+
+        //
+        // We need to start doing cuts to figure out where (not) to send this
+        // message.  The easiest cut is on address type.  If we have an IPv4
+        // destination address we quite obviously aren't giong to send it out an
+        // interface with an IPv6 address or vice versa.
+        //
+        if ((destination.addr.IsIPv4() && m_liveInterfaces[i].m_address.IsIPv6()) || (destination.addr.IsIPv4() && m_liveInterfaces[i].m_address.IsIPv6())) {
+            QCC_DbgPrintf(("IpNameServiceImpl::SendOutboundMessageQuietly(): Interface %d. is address family mismatched", i));
+            continue;
+        }
+
+        //
+        // Now we know we have a destination address which is the same address family
+        // as the current interface address.  Now, we need to see if they are on the
+        // same network.
+        //
+        // The interesting tidbit for us now is the network address prefix
+        // length (cf. net mask) that will let us know what part of the
+        // destination address corresponds to the network number and will allow
+        // us to compare destination address network with interface address
+        // network.
+        //
+        uint32_t interfaceAddressPrefixLen = m_liveInterfaces[i].m_prefixlen;
+
+        if (SameNetwork(interfaceAddressPrefixLen, m_liveInterfaces[i].m_address, destination.addr)) {
+            uint32_t flags = m_liveInterfaces[i].m_flags;
+
+            //
+            // Okay, we have found the interface that received the who-has message
+            // that started this process.
+            //
+            // When higher level code queues up messages, it doesn't know to
+            // what interfaces and therefore over what source IP addresses we
+            // will be using to send messages out on.  What this means is that
+            // we are going to have to rewrite any IP addresses into is-at
+            // messages on the fly as we prepare to send them out.
+            //
+            // The next thing we need to do is to pull out the IP address of the
+            // current interface.  It may be either IPv4 or IPv6 -- all we know
+            // now is that it matches the destination.
+            //
+            qcc::IPAddress ipv4address;
+            bool haveIPv4address = m_liveInterfaces[i].m_address.IsIPv4();
+            if (haveIPv4address) {
+                QCC_DbgPrintf(("IpNameServiceImpl::SendOutboundMessageQuietly(): Interface %d. is IPv4", i));
+                ipv4address = m_liveInterfaces[i].m_address;
+            }
+            bool interfaceIsIPv4 = haveIPv4address;
+
+            qcc::IPAddress ipv6address;
+            bool haveIPv6address = m_liveInterfaces[i].m_address.IsIPv6();
+            if (haveIPv6address) {
+                QCC_DbgPrintf(("IpNameServiceImpl::SendOutboundMessageQuietly(): Interface %d. is IPv6", i));
+                ipv6address = m_liveInterfaces[i].m_address;
+            }
+
+            //
+            // Each interface in our list is going to have eiter an IPv4 or an IPv6
+            // address.  When we send the message, we want to send out both flavors
+            // (Ipv4 and IPv6) over each interface since we want to maximize the
+            // possibility that clients will actually receive this information
+            // (i.e. we send IPv4 addressing over an IPv6 packet).  This is because
+            // the probability to get a name service packet out is actually greater
+            // over IPv6, but TCP transports want to listen on IPv4.  We do the
+            // inverse just for consistency and to prepare for when TCP might
+            // actually use IPv6.
+            //
+            // So, if the current address is IPv4, we scan for an IPv6 address on
+            // another interface of the same name.  If the current address is IPv6,
+            // we for an IPv4 address.
+            //
+            for (uint32_t j = 0; j < m_liveInterfaces.size(); ++j) {
+                if (m_liveInterfaces[i].m_sockFd == -1 ||
+                    m_liveInterfaces[j].m_interfaceName != m_liveInterfaces[i].m_interfaceName) {
+                    continue;
+                }
+                if (haveIPv4address == false && m_liveInterfaces[j].m_address.IsIPv4()) {
+                    QCC_DbgPrintf(("IpNameServiceImpl::SendOutboundMessageQuietly(): Interface %d. has IPv4 counterpart %d.", i, j));
+                    haveIPv4address = true;
+                    ipv4address = m_liveInterfaces[j].m_address;
+                    break;
+                }
+
+                if (haveIPv6address == false && m_liveInterfaces[j].m_address.IsIPv6()) {
+                    QCC_DbgPrintf(("IpNameServiceImpl::SendOutboundMessageQuietly(): Interface %d. has IPv6 counterpart %d.", i, j));
+                    haveIPv6address = true;
+                    ipv6address = m_liveInterfaces[j].m_address;
+                    break;
+                }
+            }
+
+            //
+            // At this point, we know both of our local IPv4 and IPv6 addresses if they exist.  Now, we have to
+            // walk the list of answer (is-at) messages and rewrite the provided addresses
+            // that will correspond to the interface we are sending the message out
+            // of.
+            //
+            for (uint8_t j = 0; j < header.GetNumberAnswers(); ++j) {
+                QCC_DbgPrintf(("IpNameServiceImpl::SendOutboundMessageQuietly(): Rewrite answer %d.", j));
+
+                IsAt* isAt;
+                header.GetAnswer(j, &isAt);
+
+                //
+                // Do the version-specific rewriting of the addresses in this is-at message.
+                //
+                RewriteVersionSpecific(msgVersion, isAt, haveIPv4address, ipv4address, haveIPv6address, ipv6address);
+            }
+
+            //
+            // Send the protocol message described by the header, with its contained
+            // rewritten is-at messages out on the socket that corresonds to the
+            // live interface we chose for sending.  Note that the actual destination
+            //
+            QCC_DbgPrintf(("IpNameServiceImpl::SendOutboundMessageQuietly(): SendProtocolMessage()"));
+            SendProtocolMessage(m_liveInterfaces[i].m_sockFd, ipv4address, interfaceAddressPrefixLen, flags, interfaceIsIPv4, header, i);
+        }
+    }
+}
+
+void IpNameServiceImpl::SendOutboundMessageActively(Header& header)
+{
+    QCC_DbgPrintf(("IpNameServiceImpl::SendOutboundMessageActively()"));
+
+    //
+    // Make a note of what version this message is on, since there is a
+    // difference in what information is there that will need to be passed down
+    // in order to rewrite the addresses (see below).
+    //
+    uint32_t nsVersion, msgVersion;
+    header.GetVersion(nsVersion, msgVersion);
+
+    //
+    // We walk the list of live interfaces looking for those with IPv4 or IPv6
+    // addresses, rewrite the messages as required for those interfaces and send
+    // them out if they have been enabled.
+    //
+    QCC_DbgPrintf(("IpNameServiceImpl::SendOutboundMessageActively(): Walk interfaces"));
+
+    for (uint32_t i = 0; (m_state == IMPL_RUNNING || m_terminal) && (i < m_liveInterfaces.size()); ++i) {
+        QCC_DbgPrintf(("IpNameServiceImpl::SendOutboundMessageActively(): Checking out live interface %d. (\"%s\")",
+                       i, m_liveInterfaces[i].m_interfaceName.c_str()));
+
+        //
+        // Don't bother to do anything if the socket FD isn't initialized, since
+        // we wouldn't be able to send anyway.
+        //
+        if (m_liveInterfaces[i].m_sockFd == -1) {
+            QCC_DbgPrintf(("IpNameServiceImpl::SendOutboundMessageActively(): Interface %d. is not live", i));
+            continue;
+        }
+
+        QCC_DbgPrintf(("IpNameServiceImpl::SendOutboundMessageActively(): Interface %d. is live", i));
+
+        //
+        // We have a candidate interface to send the message out on.  The
+        // question is whether or not the current interface as indicated by the
+        // interface name is on the list of requested interfaces for the
+        // transport mask found in the message.  If it is not, we must not send
+        // this message out the current interface.
+        //
+        // The requested interfaces are stored on a per-transport basis.  Each
+        // transport can open a different list of interfaces, and these lists
+        // are selected by the <transportIndex> which is derived from the
+        // transport mask passed to the originating advertisement or disdovery
+        // operation.  The transport mask comes to us in the questions and
+        // answers stored in the message (header).
+        //
+        // To keep things at least slightly simpler, if any of the questions or
+        // answers in our message have a transport mask that refers to a
+        // transport that, in turn, has either a wildcard or the current
+        // specific interface opened, we approve this interface as one to which
+        // the message can be sent.
+        //
+        // We have to be careful about sending messages from transports that
+        // open a wildcard interface as well.  Wildcard means all interfaces,
+        // but all interfaces really means all except for "special use"
+        // interfaces like Wi-Fi Direct interfaces on Android.  We don't know
+        // what interfaces are actually in use by the Wi-Fi Direct subsystem but
+        // it does seem that any P2P-based interface will begin with the string
+        // "p2p" as in "p2p0" or "p2p-p2p0-0".
+        //
+        bool interfaceApproved = false;
+
+        //
+        // Do we have any questions that need to go out on this interface?
+        //
+        for (uint8_t j = 0; j < header.GetNumberQuestions(); ++j) {
+            WhoHas* whoHas;
+            header.GetQuestion(j, &whoHas);
+
+            //
+            // Get the transport mask referred to by the current question (who-has)
+            // and convert the mask into an index into the per-transport data.
+            //
+            TransportMask transportMask = whoHas->GetTransportMask();
+            assert(transportMask != TRANSPORT_NONE && "IpNameServiceImpl::SendOutboundMessageActively(): TransportMask must always be set");
+
+            uint32_t transportIndex = IndexFromBit(transportMask);
+            assert(transportIndex < 16 && "IpNameServiceImpl::SendOutboundMessageActively(): Bad transport index");
+
+            //
+            // If this interface is requested as an outbound interface for this
+            // transport, we approve sending it over that interface.
+            //
+            if (InterfaceRequested(transportIndex, i)) {
+                interfaceApproved = true;
+                break;
+            }
+        }
+
+        //
+        // Do we have any answers that need to go out on this interface?
+        //
+        for (uint8_t j = 0; j < header.GetNumberAnswers(); ++j) {
+            IsAt* isAt;
+            header.GetAnswer(j, &isAt);
+
+            TransportMask transportMask = isAt->GetTransportMask();
+            assert(transportMask != TRANSPORT_NONE && "IpNameServiceImpl::SendOutboundMessageActively(): TransportMask must always be set");
+
+            uint32_t transportIndex = IndexFromBit(transportMask);
+            assert(transportIndex < 16 && "IpNameServiceImpl::SendOutboundMessageActively(): Bad transport index");
+
+            //
+            // If this interface is requested as an outbound interface for this
+            // transport, we approve sending it over that interface.
+            //
+            if (InterfaceRequested(transportIndex, i)) {
+                interfaceApproved = true;
+                break;
+            }
+        }
+
+        //
+        // If no questions nor answers of our message need to go out, then we
+        // don't do anything on this interface.
+        //
+        if (interfaceApproved == false) {
+            QCC_DbgPrintf(("IpNameServiceImpl::SendOutboundMessageActively(): No questinos or answers for this interface"));
+            continue;
+        }
+
+        //
+        // When higher level code queues up messages, it doesn't know to what
+        // interfaces and therefore over what source IP addresses we will be
+        // using to send messages out on.  We expect our transport listeners to
+        // be listening to the appropriate INADDR_ANY address, and that they are
+        // relying on us to get the IP addressing information of the various
+        // networks we are talking to correct when we send out address and port
+        // information.  What this means is that we are going to rewrite any IP
+        // addresses into is-at messages on the fly as we prepare to send them
+        // out our sundry interfaces.  who-has messages don't include any source
+        // addresses, so we can leave them as-is.
+        //
+        // The next thing we need to do is to pull out the IP address of the
+        // current interface.  It may be either IPv4 or IPv6.
+        //
+        qcc::IPAddress ipv4address;
+        bool haveIPv4address = m_liveInterfaces[i].m_address.IsIPv4();
+        if (haveIPv4address) {
+            QCC_DbgPrintf(("IpNameServiceImpl::SendOutboundMessageActively(): Interface %d. is IPv4", i));
+            ipv4address = m_liveInterfaces[i].m_address;
+        }
+        bool interfaceIsIPv4 = haveIPv4address;
+
+        qcc::IPAddress ipv6address;
+        bool haveIPv6address = m_liveInterfaces[i].m_address.IsIPv6();
+        if (haveIPv6address) {
+            QCC_DbgPrintf(("IpNameServiceImpl::SendOutboundMessageActively(): Interface %d. is IPv6", i));
+            ipv6address = m_liveInterfaces[i].m_address;
+        }
+
+        //
+        // While we're here pulling out IP addresses, take the time to get the
+        // network address prefix length (cf. net mask) and flags for the
+        // interface.  We'll need to pass them on down to the method that does
+        // the sending so it can figure out subnet directed broadcast addresses
+        // if it needs to.
+        //
+        uint32_t interfaceAddressPrefixLen = m_liveInterfaces[i].m_prefixlen;
+        uint32_t flags = m_liveInterfaces[i].m_flags;
+
+        //
+        // Each interface in our list is going to have eiter an IPv4 or an IPv6
+        // address.  When we send the message, we want to send out both flavors
+        // (Ipv4 and IPv6) over each interface since we want to maximize the
+        // possibility that clients will actually receive this information
+        // (i.e. we send IPv4 addressing over an IPv6 packet).  This is because
+        // the probability to get a name service packet out is actually greater
+        // over IPv6, but TCP transports want to listen on IPv4.  We do the
+        // inverse just for consistency and to prepare for when TCP might
+        // actually use IPv6.
+        //
+        // So, if the current address is IPv4, we scan for an IPv6 address on
+        // another interface of the same name.  If the current address is IPv6,
+        // we for an IPv4 address.
+        //
+        for (uint32_t j = 0; j < m_liveInterfaces.size(); ++j) {
+            if (m_liveInterfaces[i].m_sockFd == -1 ||
+                m_liveInterfaces[j].m_interfaceName != m_liveInterfaces[i].m_interfaceName) {
+                continue;
+            }
+            if (haveIPv4address == false && m_liveInterfaces[j].m_address.IsIPv4()) {
+                QCC_DbgPrintf(("IpNameServiceImpl::SendOutboundMessageActively(): Interface %d. has IPv4 counterpart %d.", i, j));
+                haveIPv4address = true;
+                ipv4address = m_liveInterfaces[j].m_address;
+                break;
+            }
+
+            if (haveIPv6address == false && m_liveInterfaces[j].m_address.IsIPv6()) {
+                QCC_DbgPrintf(("IpNameServiceImpl::SendOutboundMessageActively(): Interface %d. has IPv6 counterpart %d.", i, j));
+                haveIPv6address = true;
+                ipv6address = m_liveInterfaces[j].m_address;
+                break;
+            }
+        }
+
+        //
+        // At this point, we are ready to multicast out an interface and we know
+        // both of our IPv4 and IPv6 addresses if they exist.  Now, we have to
+        // walk the list of answer (is-at) messages and rewrite the provided addresses
+        // that will correspond to the interface we are sending the message out
+        // of.  Recall that until this point, nobody knew the addresses that the
+        // message was going out over.  Question (who-has) messages don't have any
+        // address information so we don't have to touch them.
+        //
+        for (uint8_t j = 0; j < header.GetNumberAnswers(); ++j) {
+            QCC_DbgPrintf(("IpNameServiceImpl::SendOutboundMessageActively(): Rewrite answer %d.", j));
+
+            IsAt* isAt;
+            header.GetAnswer(j, &isAt);
+
+            //
+            // Do the version-specific rewriting of the addresses in this is-at message.
+            //
+            RewriteVersionSpecific(msgVersion, isAt, haveIPv4address, ipv4address, haveIPv6address, ipv6address);
+        }
+
+        //
+        // Send the protocol message described by the header, with its contained
+        // rewritten is-at messages out on the socket that corresonds to the
+        // live interface we approved for sending.
+        //
+        QCC_DbgPrintf(("IpNameServiceImpl::SendOutboundMessageActively(): SendProtocolMessage()"));
+        SendProtocolMessage(m_liveInterfaces[i].m_sockFd, ipv4address, interfaceAddressPrefixLen, flags, interfaceIsIPv4, header, i);
+    }
+}
+
 void IpNameServiceImpl::SendOutboundMessages(void)
 {
+    QCC_DbgPrintf(("IpNameServiceImpl::SendOutboundMessages()"));
+
     //
-    // We know what interfaces can be currently used to send messages
-    // over, so now send any messages we have queued for transmission.
+    // Send any messages we have queued for transmission.  We expect to be
+    // called with the mutex locked so we can wander around in the various
+    // protected data structures freely.
     //
     while (m_outbound.size() && (m_state == IMPL_RUNNING || m_terminal)) {
 
@@ -2064,186 +3282,31 @@ void IpNameServiceImpl::SendOutboundMessages(void)
         Header header = m_outbound.front();
 
         //
-        // When higher level code queues up messages, it doesn't know to what
-        // interfaces and therefore over what source IP addresses it will be
-        // using.  We expect the transport listeners to be listening to the
-        // appropriate INADDR_ANY address, and relying on us to get the IP
-        // addressing information of the various networks we are talking to
-        // correct.  What this means is that we are going to rewrite any IP
-        // addresses into is-at messages on the fly as we prepare to send them
-        // out our sundry interfaces.  who-has messages don't include any
-        // source addresses, so we leave them as-is.
+        // We have the concept of quiet advertisements that imply quiet
+        // (unicast) responses.  If we have a quiet response, we know because a
+        // destination address will have been set in the header.
         //
-        // IP-based transports can implement four basic mechanisms for moving
-        // bits (reliable IPv4, unreliable IPv4, reliable IPv6 and unreliable
-        // IPv4), so we need to communicate addresses in the contents of the
-        // name service packets and can not rely on packet source addresses at
-        // all.
-        //
-        // So, we walk the list of live interfaces looking for those with IPv4
-        // or IPv6 addresses, rewrite the messages as required for those
-        // interfaces and send them out.
-        //
-        QCC_DbgPrintf(("IpNameServiceImpl::SendOutboundMessages(): Walk interfaces"));
-        for (uint32_t i = 0; (m_state == IMPL_RUNNING || m_terminal) && (i < m_liveInterfaces.size()); ++i) {
-            QCC_DbgPrintf(("IpNameServiceImpl::SendOutboundMessages(): Checking out live interface %d.", i));
-
-            //
-            // Don't bother if the socket FD isn't initialized, since we
-            // wouldn't be able to send anything anyway.
-            //
-            if (m_liveInterfaces[i].m_sockFd != -1) {
-
-                QCC_DbgPrintf(("IpNameServiceImpl::SendOutboundMessages(): Interface %d. is live and IPv6", i));
-
-                uint32_t interfaceAddressPrefixLen = m_liveInterfaces[i].m_prefixlen;
-                uint32_t flags = m_liveInterfaces[i].m_flags;
-
-                qcc::IPAddress ipv4Address;
-                bool haveIPv4Address = m_liveInterfaces[i].m_address.IsIPv4();
-                if (haveIPv4Address) {
-                    ipv4Address = m_liveInterfaces[i].m_address;
-                }
-                bool interfaceIsIPv4 = haveIPv4Address;
-
-                qcc::IPAddress ipv6Address;
-                bool haveIPv6Address = m_liveInterfaces[i].m_address.IsIPv6();
-                if (haveIPv6Address) {
-                    ipv6Address = m_liveInterfaces[i].m_address;
-                }
-
-                //
-                // In order to get all of the information we need, if the
-                // current address is IPv4, we need to scan for an IPv6 address.
-                // If the current address is IPv6, we need to scan for an IPv4
-                // address.
-                //
-                for (uint32_t j = 0; j < m_liveInterfaces.size(); ++j) {
-                    if (m_liveInterfaces[i].m_sockFd == -1 ||
-                        m_liveInterfaces[j].m_interfaceName != m_liveInterfaces[i].m_interfaceName) {
-                        continue;
-                    }
-                    if (haveIPv4Address == false && m_liveInterfaces[j].m_address.IsIPv4()) {
-                        QCC_DbgPrintf(("IpNameServiceImpl::SendOutboundMessages(): Interface %d. has IPv4 counterpart %d.", i, j));
-                        haveIPv4Address = true;
-                        ipv4Address = m_liveInterfaces[j].m_address;
-                        break;
-                    }
-
-                    if (haveIPv6Address == false && m_liveInterfaces[j].m_address.IsIPv6()) {
-                        QCC_DbgPrintf(("IpNameServiceImpl::SendOutboundMessages(): Interface %d. has IPv6 counterpart %d.", i, j));
-                        haveIPv6Address = true;
-                        ipv6Address = m_liveInterfaces[j].m_address;
-                        break;
-                    }
-                }
-
-                //
-                // At this point, we are ready to multicast out an interface and
-                // we know our IPv4 and IPv6 addresses if they exist.  Now, we
-                // have to walk the list of answer messages and rewrite the
-                // provided addresses.
-                //
-                for (uint8_t j = 0; j < header.GetNumberAnswers(); ++j) {
-                    QCC_DbgPrintf(("IpNameServiceImpl::SendOutboundMessages(): Rewrite answer %d.", j));
-
-                    IsAt* isAt;
-                    header.GetAnswer(j, &isAt);
-
-                    //
-                    // Exactly what we need to set depends on the version of the
-                    // message.  First, check for version zero in the header and
-                    // if we have one of those, do the version-zero specific
-                    // changes.
-                    //
-                    uint32_t nsVersion, msgVersion;
-                    header.GetVersion(nsVersion, msgVersion);
-                    if (msgVersion == 0) {
-                        QCC_DbgPrintf(("IpNameServiceImpl::SendOutboundMessages(): Answer %d. gets version zero", j));
-
-                        //
-                        // We're modifying the answsers in-place so clear any
-                        // state we might have added on the last iteration.
-                        //
-                        isAt->SetVersion(0, 0);
-                        isAt->SetTcpFlag(true);
-                        isAt->SetUdpFlag(true);
-                        isAt->ClearIPv4();
-                        isAt->ClearIPv6();
-
-                        //
-                        // For version zero, the name service was an integral
-                        // part of the TCP transport.  Because of this, we
-                        // know implicitly that the only kind of address
-                        // supported is the reliable IPv4 address.  This means
-                        // we just need to set the IPv4 address of the packet
-                        // and we're done.
-                        //
-                        if (haveIPv4Address) {
-                            isAt->SetIPv4(ipv4Address.ToString());
-                        }
-                    }
-
-                    //
-                    // Check for version one in the header and if we have one of
-                    // those, do the version-one specific changes.
-                    //
-                    header.GetVersion(nsVersion, msgVersion);
-                    if (msgVersion == 1) {
-                        QCC_DbgPrintf(("IpNameServiceImpl::SendOutboundMessages(): Answer %d. gets version one", j));
-
-                        //
-                        // We're modifying the answsers in-place so clear any
-                        // state we might have added on the last iteration.
-                        //
-                        isAt->SetVersion(1, 1);
-
-                        //
-                        // This is only valid until version 3.1 introduces new
-                        // transports that use the IP name service.
-                        //
-                        isAt->SetTransportMask(TRANSPORT_TCP);
-                        isAt->ClearReliableIPv4();
-                        isAt->ClearUnreliableIPv4();
-                        isAt->ClearReliableIPv6();
-                        isAt->ClearUnreliableIPv6();
-
-                        //
-                        // Now we can write the various addresses into the
-                        // packet if they are called for.
-                        //
-                        if (haveIPv4Address && m_reliableIPv4Port) {
-                            isAt->SetReliableIPv4(ipv4Address.ToString(), m_reliableIPv4Port);
-                        }
-                        if (haveIPv4Address && m_unreliableIPv4Port) {
-                            isAt->SetUnreliableIPv4(ipv4Address.ToString(), m_unreliableIPv4Port);
-                        }
-                        if (m_reliableIPv6Port) {
-                            isAt->SetReliableIPv6(ipv6Address.ToString(), m_reliableIPv6Port);
-                        }
-                        if (m_unreliableIPv6Port) {
-                            isAt->SetUnreliableIPv6(ipv6Address.ToString(), m_unreliableIPv6Port);
-                        }
-                    }
-                }
-
-                //
-                // At this point, we have ignored the questions (who-has) on the
-                // header since they stay the same, and we have rewritten the
-                // answers (is-at) on the header according to the version.  Now
-                // we can the modified message on out the current interface.
-                //
-                QCC_DbgPrintf(("IpNameServiceImpl::SendOutboundMessages(): SendProtocolMessageg()"));
-                SendProtocolMessage(m_liveInterfaces[i].m_sockFd, ipv6Address, interfaceAddressPrefixLen, flags,
-                                    interfaceIsIPv4, header);
-            }
+        if (header.DestinationSet()) {
+            SendOutboundMessageQuietly(header);
+        } else {
+            SendOutboundMessageActively(header);
         }
 
         //
-        // The current message has been sent to all of the live interfaces, so
-        // we can discard it and loop back for another.
+        // The current message has been sent to any and all of interfaces that
+        // make sense, so we can discard it and loop back for another.
         //
         m_outbound.pop_front();
+
+        // This is to limit the number of name service messages that
+        // can be sent out on the network for any given amount of time; which
+        // is good for preventing our users from trying to advertise zillions
+        // of names and flooding the net.
+        //
+        m_mutex.Unlock();
+        qcc::Sleep(rand() % 128);
+        m_mutex.Lock();
+
     }
 }
 
@@ -2305,6 +3368,8 @@ void* IpNameServiceImpl::Run(void* arg)
         }
 
         GetTimeNow(&tNow);
+
+        // printf("%s: m_mutex.Lock()\n", __FUNCTION__);
         m_mutex.Lock();
 
         //
@@ -2343,11 +3408,11 @@ void* IpNameServiceImpl::Run(void* arg)
         // range.
         //
         // What drives the middle ground between MAX and MIN timing?  The
-        // presence or absence of Locate() and Advertise() calls.  If the
-        // application is poked by an impatient user who "knows" she should be
-        // able to connect, she may arrange to send out a Locate() or
-        // Advertise().  This is indicated to us by a message on the m_outbound
-        // queue.
+        // presence or absence of FindAdvertisedName() and AdvertiseName()
+        // calls.  If the application is poked by an impatient user who "knows"
+        // she should be able to connect, she may arrange to send out a
+        // FindAdvertiseName() or AdvertiseName().  This is indicated to us by a
+        // message on the m_outbound queue.
         //
         // So there are three basic cases which cause us to rn the lazy updater:
         //
@@ -2386,7 +3451,7 @@ void* IpNameServiceImpl::Run(void* arg)
         //
         if (IsStopping()) {
             QCC_DbgPrintf(("IpNameServiceImpl::Run(): Stopping.  ClearLiveInterfaces() and break"));
-            QCC_DbgPrintf(("IpNameServiceImpl::Run(): Giving mutex"));
+            // printf("%s: m_mutex.Unlock()\n", __FUNCTION__);
             m_mutex.Unlock();
             ClearLiveInterfaces();
             break;
@@ -2419,6 +3484,7 @@ void* IpNameServiceImpl::Run(void* arg)
         // we definitely need to release other (user) threads that might
         // be waiting to talk to us.
         //
+        // printf("%s: m_mutex.Unlock()\n", __FUNCTION__);
         m_mutex.Unlock();
 
         //
@@ -2458,15 +3524,18 @@ void* IpNameServiceImpl::Run(void* arg)
                 // the is-at messages metioned above, and then we run until they
                 // are all processed and then we exit.
                 //
-                // Calling Retransmit(true) will queue the desired terminal
-                // is-at messages on the m_outbound list.  To ensure that they
-                // are sent before we exit, we set m_termianl to true.  We will
-                // have set m_state to IMPL_STOPPING in IpNameServiceImpl::Stop.  This
-                // stops new external requests from being acted upon.  We then
-                // continue in our loop until the outbound queue is empty and
-                // then exit the run routine (above).
+                // Calling Retransmit(index, true, false) will queue the desired
+                // terminal is-at messages from the given transport on the
+                // m_outbound list.  To ensure that they are sent before we
+                // exit, we set m_terminal to true.  We will have set m_state to
+                // IMPL_STOPPING in IpNameServiceImpl::Stop.  This stops new
+                // external requests from being acted upon.  We then continue in
+                // our loop until the outbound queue is empty and then exit the
+                // run routine (above).
                 //
-                Retransmit(true);
+                for (uint32_t index = 0; index < N_TRANSPORTS; ++index) {
+                    Retransmit(index, true, false, qcc::IPEndpoint("0.0.0.0", 0));
+                }
                 m_terminal = true;
                 break;
             } else if (*i == &timerEvent) {
@@ -2476,6 +3545,7 @@ void* IpNameServiceImpl::Run(void* arg)
                 // to do any protocol maintenance, like retransmitting queued
                 // advertisements.
                 //
+
                 DoPeriodicMaintenance();
             } else if (*i == &m_wakeEvent) {
                 QCC_DbgPrintf(("IpNameServiceImpl::Run(): Wake event fired"));
@@ -2526,10 +3596,13 @@ void* IpNameServiceImpl::Run(void* arg)
                     continue;
                 }
 
+                QCC_DbgHLPrintf(("IpNameServiceImpl::Run(): Got IPNS message from \"%s\"", address.ToString().c_str()));
+
                 //
                 // We got a message over the multicast channel.  Deal with it.
                 //
-                HandleProtocolMessage(buffer, nbytes, address);
+                qcc::IPEndpoint endpoint(address, port);
+                HandleProtocolMessage(buffer, nbytes, endpoint);
             }
         }
     }
@@ -2586,7 +3659,7 @@ void IpNameServiceImpl::Retry(void)
     }
 }
 
-void IpNameServiceImpl::Retransmit(bool exiting)
+void IpNameServiceImpl::Retransmit(uint32_t transportIndex, bool exiting, bool quietly, const qcc::IPEndpoint& destination)
 {
     QCC_DbgPrintf(("IpNameServiceImpl::Retransmit()"));
 
@@ -2595,8 +3668,34 @@ void IpNameServiceImpl::Retransmit(bool exiting)
     // We are running short on toes, so don't shoot any more off by not being
     // thread-unaware.
     //
-    QCC_DbgPrintf(("IpNameServiceImpl::Retransmit(): Taking lock"));
+    // printf("%s: m_mutex.Lock()\n", __FUNCTION__);
     m_mutex.Lock();
+
+    //
+    // We've been asked to retransmit our advertised names.  There are two main
+    // classes of names: those actively advertised and those quietly advertised.
+    // The difference is that quietly advertised names only go out when a
+    // who-has message is received.  They are not sent periodically.  The
+    // reception of a who-has message is indicated by the <quietly> parameter
+    // being set to true.  Since we want to allow passive observers to hear our
+    // responses, if we get a who-has message, no matter what is being looked
+    // or, we take the opportunity to retransmit all of our names whether or not
+    // they are quitely or actively advertised.  Since quiet responses are a
+    // "new thing," we don't worry about sending down-version packets.  This all
+    // means quiet advertisement responses are quite simple as compared to
+    // active advertisement responses.  They are a special case though.
+    //
+    // So, based on these observations, we retransmit our whole list if
+    // <quietly> is true and the advertised quietly list is not empty or if the
+    // advertised list is not empty -- otherwise we don't have anything to do.
+    //
+    bool doRetransmit = (quietly && !m_advertised_quietly[transportIndex].empty()) || !m_advertised[transportIndex].empty();
+    if (doRetransmit == false) {
+        QCC_DbgPrintf(("IpNameServiceImpl::Retransmit(): Nothing to do for transportIndex %d", transportIndex));
+        // printf("%s: m_mutex.Unlock()\n", __FUNCTION__);
+        m_mutex.Unlock();
+        return;
+    }
 
     //
     // We are now at version one of the protocol.  There is a significant
@@ -2607,9 +3706,12 @@ void IpNameServiceImpl::Retransmit(bool exiting)
     // of message.  Since the version is located in the message header, this
     // means two messages.
     //
-    // Do it once for version zero.
+    // Put together and send response packets for version zero, but only if the
+    // transport index corresponds to TRANSPORT_TCP since that was the only
+    // possibility in version zero and keeping in mind that we aren't going to
+    // send version zero messages over our newly defined "quiet" mechanism.
     //
-    {
+    if (transportIndex == IndexFromBit(TRANSPORT_TCP) && quietly == false) {
         //
         // Keep track of how many messages we actually send in order to get all of
         // the advertisements out.
@@ -2628,26 +3730,47 @@ void IpNameServiceImpl::Retransmit(bool exiting)
         // We understand all messages from version zero to version one, and we
         // are sending a version zero message.  The whole point of sending a
         // version zero message is that can be understood by down-level code
-        // so we can't use the new versioning scheme.  We have to use some
-        // sneaky way to tell an in-the know version one client that the
-        // packet is from a version one client and that is through the setting
-        // of the UDP flag.
+        // so we can't use the new versioning scheme.
         //
         header.SetVersion(0, 0);
 
         header.SetTimer(exiting ? 0 : m_tDuration);
 
-        //
-        // The underlying protocol is capable of identifying both TCP and UDP
-        // services.  Right now, the only possibility is TCP.  See the comment in
-        // AdvertiseName for why we set the UDP flag.
-        //
         IsAt isAt;
+        isAt.SetVersion(0, 0);
+
+        //
+        // We don't actually send the transport mask in version zero packets
+        // but we make a note to ourselves to let us know on behalf of what
+        // transport we will be sending.
+        //
+        isAt.SetTransportMask(MaskFromIndex(transportIndex));
+
+        //
+        // The Complete Flag tells the other side that the message it recieves
+        // contains the complete list of well-known names advertised by the
+        // source.  We don't know that we fit them all in yet, so this must be
+        // initialized to false.
+        //
         isAt.SetCompleteFlag(false);
+
+        //
+        // We have to use some sneaky way to tell an in-the know version one
+        // client that the packet is from a version one client and that is
+        // through the setting of the UDP flag.  TCP transports are the only
+        // possibility for version zero packets and it always sets the TCP
+        // flag, of course.
+        //
         isAt.SetTcpFlag(true);
         isAt.SetUdpFlag(true);
+
         isAt.SetGuid(m_guid);
-        isAt.SetPort(m_port);
+
+        //
+        // The only possibility in version zero is that the port is the IPv4
+        // reliable port.
+        //
+        isAt.SetPort(m_reliableIPv4Port[transportIndex]);
 
         QCC_DbgPrintf(("IpNameServiceImpl::Retransmit(): Loop through advertised names"));
 
@@ -2660,7 +3783,7 @@ void IpNameServiceImpl::Retransmit(bool exiting)
         // A user can consume all available resources here by flooding us with
         // advertisements but she will only be shooting herself in the foot.
         //
-        for (list<qcc::String>::iterator i = m_advertised.begin(); i != m_advertised.end(); ++i) {
+        for (list<qcc::String>::iterator i = m_advertised[transportIndex].begin(); i != m_advertised[transportIndex].end(); ++i) {
             QCC_DbgPrintf(("IpNameServiceImpl::Retransmit(): Accumulating \"%s\"", (*i).c_str()));
 
             //
@@ -2702,6 +3825,13 @@ void IpNameServiceImpl::Retransmit(bool exiting)
                 //
                 QCC_DbgPrintf(("IpNameServiceImpl::Retransmit(): Sending partial list"));
                 header.AddAnswer(isAt);
+
+                if (quietly) {
+                    header.SetDestination(destination);
+                } else {
+                    header.ClearDestination();
+                }
+
                 QueueProtocolMessage(header);
                 ++nSent;
 
@@ -2732,13 +3862,15 @@ void IpNameServiceImpl::Retransmit(bool exiting)
             isAt.SetCompleteFlag(true);
         }
 
-        QCC_DbgPrintf(("IpNameServiceImpl::Retransmit(): Sending final message "));
+        QCC_DbgPrintf(("IpNameServiceImpl::Retransmit(): Sending final version zero message "));
         header.AddAnswer(isAt);
+
+        header.ClearDestination();
         QueueProtocolMessage(header);
     }
 
     //
-    // Do it once for version one.
+    // Put together and send response packets for version one.
     //
     {
         //
@@ -2775,23 +3907,29 @@ void IpNameServiceImpl::Retransmit(bool exiting)
         //
         isAt.SetVersion(1, 1);
 
+        //
+        // We don't know if this is going to be a complete and final list yet,
+        // but we do know which transport we are doing this on behalf of.
+        //
         isAt.SetCompleteFlag(false);
+        isAt.SetTransportMask(MaskFromIndex(transportIndex));
 
         //
-        // Version one allows us to provide four possible endpoints.
-        // XXX FIXME These should be stored per-transport mask (16 possible).
+        // Version one allows us to provide four possible endpoints.  The address
+        // will be rewritten on the way out with the address of the appropriate
+        // interface.
         //
-        if (m_reliableIPv4Port) {
-            isAt.SetReliableIPv4(m_reliableIPv4Address, m_reliableIPv4Port);
+        if (m_reliableIPv4Port[transportIndex]) {
+            isAt.SetReliableIPv4("", m_reliableIPv4Port[transportIndex]);
         }
-        if (m_unreliableIPv4Port) {
-            isAt.SetUnreliableIPv4(m_unreliableIPv4Address, m_unreliableIPv4Port);
+        if (m_unreliableIPv4Port[transportIndex]) {
+            isAt.SetUnreliableIPv4("", m_unreliableIPv4Port[transportIndex]);
         }
-        if (m_reliableIPv6Port) {
-            isAt.SetReliableIPv6(m_reliableIPv6Address, m_reliableIPv6Port);
+        if (m_reliableIPv6Port[transportIndex]) {
+            isAt.SetReliableIPv6("", m_reliableIPv6Port[transportIndex]);
         }
-        if (m_unreliableIPv6Port) {
-            isAt.SetUnreliableIPv6(m_unreliableIPv6Address, m_unreliableIPv6Port);
+        if (m_unreliableIPv6Port[transportIndex]) {
+            isAt.SetUnreliableIPv6("", m_unreliableIPv6Port[transportIndex]);
         }
 
         isAt.SetGuid(m_guid);
@@ -2807,7 +3945,7 @@ void IpNameServiceImpl::Retransmit(bool exiting)
         // A user can consume all available resources here by flooding us with
         // advertisements but she will only be shooting herself in the foot.
         //
-        for (list<qcc::String>::iterator i = m_advertised.begin(); i != m_advertised.end(); ++i) {
+        for (list<qcc::String>::iterator i = m_advertised[transportIndex].begin(); i != m_advertised[transportIndex].end(); ++i) {
             QCC_DbgPrintf(("IpNameServiceImpl::Retransmit(): Accumulating \"%s\"", (*i).c_str()));
 
             //
@@ -2849,6 +3987,13 @@ void IpNameServiceImpl::Retransmit(bool exiting)
                 //
                 QCC_DbgPrintf(("IpNameServiceImpl::Retransmit(): Sending partial list"));
                 header.AddAnswer(isAt);
+
+                if (quietly) {
+                    header.SetDestination(destination);
+                } else {
+                    header.ClearDestination();
+                }
+
                 QueueProtocolMessage(header);
                 ++nSent;
 
@@ -2867,6 +4012,38 @@ void IpNameServiceImpl::Retransmit(bool exiting)
             }
         }
 
+        if (quietly) {
+            for (list<qcc::String>::iterator i = m_advertised_quietly[transportIndex].begin(); i != m_advertised_quietly[transportIndex].end(); ++i) {
+                QCC_DbgPrintf(("IpNameServiceImpl::Retransmit(): Accumulating (quiet) \"%s\"", (*i).c_str()));
+
+                size_t currentSize = header.GetSerializedSize() + isAt.GetSerializedSize();
+                currentSize += 20;
+
+                if (currentSize + 1 + (*i).size() > NS_MESSAGE_MAX) {
+                    QCC_DbgPrintf(("IpNameServiceImpl::Retransmit(): Message is full"));
+                    QCC_DbgPrintf(("IpNameServiceImpl::Retransmit(): Sending partial list"));
+                    header.AddAnswer(isAt);
+
+                    if (quietly) {
+                        header.SetDestination(destination);
+                    } else {
+                        header.ClearDestination();
+                    }
+
+                    QueueProtocolMessage(header);
+                    ++nSent;
+
+                    QCC_DbgPrintf(("IpNameServiceImpl::Retransmit(): Resetting current list"));
+                    header.Reset();
+                    isAt.Reset();
+                    isAt.AddName(*i);
+                } else {
+                    QCC_DbgPrintf(("IpNameServiceImpl::Retransmit(): Message has room.  Adding (quiet) \"%s\"", (*i).c_str()));
+                    isAt.AddName(*i);
+                }
+            }
+        }
+
         //
         // We most likely have a partially full message waiting to go out.  If we
         // haven't sent a message, then the one message holds all of the names that
@@ -2881,10 +4058,17 @@ void IpNameServiceImpl::Retransmit(bool exiting)
 
         QCC_DbgPrintf(("IpNameServiceImpl::Retransmit(): Sending final message "));
         header.AddAnswer(isAt);
+
+        if (quietly) {
+            header.SetDestination(destination);
+        } else {
+            header.ClearDestination();
+        }
+
         QueueProtocolMessage(header);
     }
 
-    QCC_DbgPrintf(("IpNameServiceImpl::Retransmit(): Giving lock"));
+    // printf("%s: m_mutex.Unlock()\n", __FUNCTION__);
     m_mutex.Unlock();
 }
 
@@ -2893,6 +4077,7 @@ void IpNameServiceImpl::DoPeriodicMaintenance(void)
 #if HAPPY_WANDERER
     Wander();
 #endif
+    // printf("%s: m_mutex.Lock()\n", __FUNCTION__);
     m_mutex.Lock();
 
     //
@@ -2909,93 +4094,188 @@ void IpNameServiceImpl::DoPeriodicMaintenance(void)
         --m_timer;
         if (m_timer == m_tRetransmit) {
             QCC_DbgPrintf(("IpNameServiceImpl::DoPeriodicMaintenance(): Retransmit()"));
-            Retransmit(false);
+            for (uint32_t index = 0; index < N_TRANSPORTS; ++index) {
+                Retransmit(index, false, false, qcc::IPEndpoint("0.0.0.0", 0));
+            }
             m_timer = m_tDuration;
         }
     }
 
+    // printf("%s: m_mutex.Unlock()\n", __FUNCTION__);
     m_mutex.Unlock();
 }
 
-void IpNameServiceImpl::HandleProtocolQuestion(WhoHas whoHas, qcc::IPAddress address)
+void IpNameServiceImpl::HandleProtocolQuestion(WhoHas whoHas, const qcc::IPEndpoint& endpoint)
 {
-    QCC_DbgHLPrintf(("IpNameServiceImpl::HandleProtocolQuestion()"));
+    QCC_DbgPrintf(("IpNameServiceImpl::HandleProtocolQuestion(%s)", endpoint.ToString().c_str()));
 
     //
     // There are at least two threads wandering through the advertised list.
-    // We are running short on toes, so don't shoot any more off by not being
-    // thread-unaware.
     //
-    QCC_DbgHLPrintf(("IpNameServiceImpl::HandleProtocolQuestion(): Taking lock"));
+    // printf("%s: m_mutex.Lock()\n", __FUNCTION__);
     m_mutex.Lock();
 
     //
-    // Loop through the names we are being asked about, and if we have
-    // advertised any of them, we are going to need to respond to this
-    // question.
+    // The who-has message doesn't specify which transport is doing the asking.
+    // This is an oversight and should be fixed in a subsequent version.  The
+    // only reasonable thing to do is to return name matches found in all of
+    // the advertising transports.
     //
-    bool respond = false;
-    for (uint32_t i = 0; i < whoHas.GetNumberNames(); ++i) {
-        qcc::String wkn = whoHas.GetName(i);
+    for (uint32_t index = 0; index < N_TRANSPORTS; ++index) {
 
         //
-        // Zero length strings are unmatchable.  If you want to do a wildcard
-        // match, you've got to send a wildcard character.
+        // If there are no names being advertised by the transport identified by
+        // its index (actively or quietly), there is nothing to do.
         //
-        if (wkn.size() == 0) {
+        if (m_advertised[index].empty() && m_advertised_quietly[index].empty()) {
             continue;
         }
 
         //
-        // check to see if this name on the list of names we advertise.
+        // Loop through the names we are being asked about, and if we have
+        // advertised any of them, we are going to need to respond to this
+        // question.  Keep track of whether or not any of our corresponding
+        // advertisements are quiet, since we want to respond quietly to a
+        // question about a quiet advertisements.  That is, if any of the names
+        // the client is asking about corresponds to a quiet advertisement we
+        // respond directly to the client and do not multicast the response.
+        // The only way we multicast a response is if the client does not ask
+        // about any of our quietly advertised names.
         //
-        for (list<qcc::String>::iterator j = m_advertised.begin(); j != m_advertised.end(); ++j) {
+        // Becuse of this requirement, we loop through all of the names in the
+        // who-has message to see if any of them correspond to quiet
+        // advertisements.  We don't just break out and respond if we find any
+        // old match since it may be the case that the last name is the quiet
+        // one.
+        //
+        bool respond = false;
+        bool respondQuietly = false;
+        for (uint32_t i = 0; i < whoHas.GetNumberNames(); ++i) {
+            qcc::String wkn = whoHas.GetName(i);
 
             //
-            // The requested name comes in from the WhoHas message and we
-            // allow wildcards there.
+            // Zero length strings are unmatchable.  If you want to do a wildcard
+            // match, you've got to send a wildcard character.
             //
-            if (IpNameServiceImplWildcardMatch((*j), wkn)) {
-                QCC_DbgHLPrintf(("IpNameServiceImpl::HandleProtocolQuestion(): request for %s does not match my %s",
-                                 wkn.c_str(), (*j).c_str()));
+            if (wkn.size() == 0) {
                 continue;
-            } else {
-                respond = true;
-                break;
+            }
+
+            //
+            // check to see if this name on the list of names we actively advertise.
+            //
+            for (list<qcc::String>::iterator j = m_advertised[index].begin(); j != m_advertised[index].end(); ++j) {
+
+                //
+                // The requested name comes in from the WhoHas message and we
+                // allow wildcards there.
+                //
+                if (IpNameServiceImplWildcardMatch((*j), wkn)) {
+                    QCC_DbgPrintf(("IpNameServiceImpl::HandleProtocolQuestion(): request for %s does not match my %s",
+                                   wkn.c_str(), (*j).c_str()));
+                    continue;
+                } else {
+                    respond = true;
+                    break;
+                }
+            }
+
+            //
+            // Check to see if this name on the list of names we quietly advertise.
+            //
+            for (list<qcc::String>::iterator j = m_advertised_quietly[index].begin(); j != m_advertised_quietly[index].end(); ++j) {
+
+                //
+                // The requested name comes in from the WhoHas message and we
+                // allow wildcards there.
+                //
+                if (IpNameServiceImplWildcardMatch((*j), wkn)) {
+                    QCC_DbgPrintf(("IpNameServiceImpl::HandleProtocolQuestion(): request for %s does not match my %s",
+                                   wkn.c_str(), (*j).c_str()));
+                    continue;
+                } else {
+                    respond = true;
+                    respondQuietly = true;
+                    break;
+                }
             }
         }
 
         //
-        // If we find a match, don't bother going any further since we need
-        // to respond in any case.
+        // Since any response we send must include all of the advertisements we
+        // are exporting; this just means to retransmit all of our advertisements.
         //
         if (respond) {
-            break;
+            // printf("%s: m_mutex.Unlock()\n", __FUNCTION__);
+            m_mutex.Unlock();
+
+            Retransmit(index, false, respondQuietly, endpoint);
+
+            // printf("%s: m_mutex.Lock()\n", __FUNCTION__);
+            m_mutex.Lock();
         }
     }
 
-    QCC_DbgHLPrintf(("IpNameServiceImpl::HandleProtocolQuestion(): Giving lock"));
+    // printf("%s: m_mutex.Unlock()\n", __FUNCTION__);
     m_mutex.Unlock();
-
-    //
-    // Since any response we send must include all of the advertisements we
-    // are exporting; this just means to retransmit all of our advertisements.
-    //
-    if (respond) {
-        Retransmit(false);
-    }
 }
 
-void IpNameServiceImpl::HandleProtocolAnswer(IsAt isAt, uint32_t timer, qcc::IPAddress address)
+void IpNameServiceImpl::HandleProtocolAnswer(IsAt isAt, uint32_t timer, const qcc::IPEndpoint& endpoint)
 {
-    QCC_DbgHLPrintf(("IpNameServiceImpl::HandleProtocolAnswer()"));
+    QCC_DbgPrintf(("IpNameServiceImpl::HandleProtocolAnswer(%s)", endpoint.ToString().c_str()));
 
     //
-    // If there are no callbacks we can't tell the user anything about what is
-    // going on the net, so it's pointless to go any further.
+    // We have to determine where the transport mask is going to come
+    // from.  For version zero messages, we infer it as TRANSPORT_TCP
+    // since that was the only possibility.  For version one and greater
+    // messages the transport mask is included in the message.
     //
-    if (m_callback == 0) {
-        QCC_DbgPrintf(("IpNameServiceImpl::HandleProtocolAnswer(): No callback, so nothing to do"));
+    TransportMask transportMask;
+    uint32_t transportIndex;
+
+    uint32_t nsVersion, msgVersion;
+    isAt.GetVersion(nsVersion, msgVersion);
+    if (msgVersion == 0) {
+        transportMask = TRANSPORT_TCP;
+        transportIndex = IndexFromBit(TRANSPORT_TCP);
+    } else {
+        transportMask = isAt.GetTransportMask();
+
+        if (CountOnes(transportMask) != 1) {
+            QCC_LogError(ER_BAD_TRANSPORT_MASK, ("IpNameServiceImpl::HandleProtocolAnswer(): Bad transport mask"));
+            return;
+        }
+
+        transportIndex = IndexFromBit(transportMask);
+        assert(transportIndex < 16 && "IpNameServiceImpl::SetCallback(): Bad callback index");
+    }
+
+    //
+    // We need protection since other threads can call in and change the
+    // callback out from under us if we do not use protection.
+    // We want to have a contract that says we won't ever send out a
+    // callback after it is cleared.  Taking a lock
+    // and holding it during the callback is a bit dangerous, so we grab the lock,
+    // set m_protect_callback to true and then release the lock before making the
+    // callback. We therefore do expect that callbacks won't do
+    // something silly like call back and cancel callbacks or make some other
+    // call back into this class from another direction.
+    //
+    // printf("%s: m_mutex.Lock()\n", __FUNCTION__);
+    m_mutex.Lock();
+
+    //
+    // If there is no callback for the provided transport, we can't tell the
+    // user anything about what is going on the net, so it's pointless to go any
+    // further.
+    //
+
+    if (m_callback[transportIndex] == NULL) {
+        QCC_DbgPrintf(("IpNameServiceImpl::HandleProtocolAnswer(): No callback for transport, so nothing to do"));
+
+        // printf("%s: m_mutex.Unlock()\n", __FUNCTION__);
+        m_mutex.Unlock();
+
         return;
     }
 
@@ -3005,12 +4285,16 @@ void IpNameServiceImpl::HandleProtocolAnswer(IsAt isAt, uint32_t timer, qcc::IPA
     // (version zero messages).  We know that a version one name service will be
     // following up with a version one packet, so a version zero compatibility
     // message provides incomplete information -- we drop such messages here.
+    // The indication that this is the case is both versions being zero with a
+    // UDP flag being true.
     //
-    uint32_t nsVersion, msgVersion;
-    isAt.GetVersion(nsVersion, msgVersion);
     if (nsVersion == 0 && msgVersion == 0) {
         if (isAt.GetUdpFlag()) {
             QCC_DbgPrintf(("IpNameServiceImpl::HandleProtocolAnswer(): Ignoring version zero message from version one peer"));
+
+            // printf("%s: m_mutex.Unlock()\n", __FUNCTION__);
+            m_mutex.Unlock();
+
             return;
         }
     }
@@ -3070,7 +4354,7 @@ void IpNameServiceImpl::HandleProtocolAnswer(IsAt isAt, uint32_t timer, qcc::IPA
         //
         qcc::String recvfromAddress, ipv4address, ipv6address;
 
-        recvfromAddress = address.ToString();
+        recvfromAddress = endpoint.addr.ToString();
         QCC_DbgPrintf(("IpNameServiceImpl::HandleProtocolAnswer(): Got IP %s from recvfrom", recvfromAddress.c_str()));
 
         if (isAt.GetIPv4Flag()) {
@@ -3109,13 +4393,18 @@ void IpNameServiceImpl::HandleProtocolAnswer(IsAt isAt, uint32_t timer, qcc::IPA
         // got broken out of the TCP transport.  We expect the transport to do
         // that now.
         //
-        if ((address.IsIPv4() && !ipv4address.size())) {
+        if ((endpoint.addr.IsIPv4() && !ipv4address.size())) {
             snprintf(addrbuf, sizeof(addrbuf), "r4addr=%s,r4port=%d", recvfromAddress.c_str(), port);
-            QCC_DbgPrintf(("IpNameServiceImpl::HandleProtocolAnswer(): Calling back with %s", addrbuf));
             qcc::String busAddress(addrbuf);
 
-            if (m_callback) {
-                (*m_callback)(busAddress, guid, wkn, timer);
+            if (m_callback[transportIndex]) {
+                m_protect_callback = true;
+                m_mutex.Unlock();
+                QCC_DbgPrintf(("IpNameServiceImpl::HandleProtocolAnswer(): Calling back with %s", addrbuf));
+                (*m_callback[transportIndex])(busAddress, guid, wkn, timer);
+                m_mutex.Lock();
+                m_protect_callback = false;
+
             }
         }
 
@@ -3125,11 +4414,17 @@ void IpNameServiceImpl::HandleProtocolAnswer(IsAt isAt, uint32_t timer, qcc::IPA
         //
         if (ipv4address.size()) {
             snprintf(addrbuf, sizeof(addrbuf), "r4addr=%s,r4port=%d", ipv4address.c_str(), port);
-            QCC_DbgPrintf(("IpNameServiceImpl::HandleProtocolAnswer(): Calling back with %s", addrbuf));
             qcc::String busAddress(addrbuf);
 
-            if (m_callback) {
-                (*m_callback)(busAddress, guid, wkn, timer);
+            if (m_callback[transportIndex]) {
+                m_protect_callback = true;
+                m_mutex.Unlock();
+
+                QCC_DbgPrintf(("IpNameServiceImpl::HandleProtocolAnswer(): Calling back with %s", addrbuf));
+                (*m_callback[transportIndex])(busAddress, guid, wkn, timer);
+                m_mutex.Lock();
+                m_protect_callback = false;
+
             }
         }
 
@@ -3139,11 +4434,17 @@ void IpNameServiceImpl::HandleProtocolAnswer(IsAt isAt, uint32_t timer, qcc::IPA
         //
         if (ipv6address.size()) {
             snprintf(addrbuf, sizeof(addrbuf), "r6addr=%s,r6port=%d", ipv6address.c_str(), port);
-            QCC_DbgHLPrintf(("IpNameServiceImpl::HandleProtocolAnswer(): Calling back with %s", addrbuf));
             qcc::String busAddress(addrbuf);
 
-            if (m_callback) {
-                (*m_callback)(busAddress, guid, wkn, timer);
+            if (m_callback[transportIndex]) {
+                m_protect_callback = true;
+                m_mutex.Unlock();
+
+                QCC_DbgPrintf(("IpNameServiceImpl::HandleProtocolAnswer(): Calling back with %s", addrbuf));
+                (*m_callback[transportIndex])(busAddress, guid, wkn, timer);
+                m_mutex.Lock();
+                m_protect_callback = false;
+
             }
         }
     } else if (msgVersion == 1) {
@@ -3231,17 +4532,25 @@ void IpNameServiceImpl::HandleProtocolAnswer(IsAt isAt, uint32_t timer, qcc::IPA
         //
         qcc::String busAddress(addrbuf);
 
-        QCC_DbgHLPrintf(("IpNameServiceImpl::HandleProtocolAnswer(): Calling back with %s", busAddress.c_str()));
+        if (m_callback[transportIndex]) {
+            m_protect_callback = true;
+            m_mutex.Unlock();
 
-        if (m_callback) {
-            (*m_callback)(busAddress, guid, wkn, timer);
+            QCC_DbgPrintf(("IpNameServiceImpl::HandleProtocolAnswer(): Calling back with %s", busAddress.c_str()));
+            (*m_callback[transportIndex])(busAddress, guid, wkn, timer);
+            m_mutex.Lock();
+            m_protect_callback = false;
+
         }
     }
+
+    // printf("%s: m_mutex.Unlock()\n", __FUNCTION__);
+    m_mutex.Unlock();
 }
 
-void IpNameServiceImpl::HandleProtocolMessage(uint8_t const* buffer, uint32_t nbytes, qcc::IPAddress address)
+void IpNameServiceImpl::HandleProtocolMessage(uint8_t const* buffer, uint32_t nbytes, const qcc::IPEndpoint& endpoint)
 {
-    QCC_DbgHLPrintf(("IpNameServiceImpl::HandleProtocolMessage(0x%x, %d, %s)", buffer, nbytes, address.ToString().c_str()));
+    QCC_DbgPrintf(("IpNameServiceImpl::HandleProtocolMessage(0x%x, %d, %s)", buffer, nbytes, endpoint.ToString().c_str()));
 
 #if HAPPY_WANDERER
     if (Wander() == false) {
@@ -3277,7 +4586,7 @@ void IpNameServiceImpl::HandleProtocolMessage(uint8_t const* buffer, uint32_t nb
     // to pass on this information to other interested bystanders.
     //
     for (uint8_t i = 0; i < header.GetNumberQuestions(); ++i) {
-        HandleProtocolQuestion(header.GetQuestion(i), address);
+        HandleProtocolQuestion(header.GetQuestion(i), endpoint);
     }
 
     //
@@ -3296,7 +4605,7 @@ void IpNameServiceImpl::HandleProtocolMessage(uint8_t const* buffer, uint32_t nb
         header.GetVersion(nsVersion, msgVersion);
         isAt.SetVersion(nsVersion, msgVersion);
         if (m_loopback || (isAt.GetGuid() != m_guid)) {
-            HandleProtocolAnswer(isAt, header.GetTimer(), address);
+            HandleProtocolAnswer(isAt, header.GetTimer(), endpoint);
         }
     }
 }
@@ -3304,12 +4613,14 @@ void IpNameServiceImpl::HandleProtocolMessage(uint8_t const* buffer, uint32_t nb
 QStatus IpNameServiceImpl::Start()
 {
     QCC_DbgPrintf(("IpNameServiceImpl::Start()"));
+    // printf("%s: m_mutex.Lock()\n", __FUNCTION__);
     m_mutex.Lock();
     assert(IsRunning() == false);
-    QCC_DbgPrintf(("IpNameServiceImpl::Start(): Starting thread"));
     m_state = IMPL_RUNNING;
+    QCC_DbgPrintf(("IpNameServiceImpl::Start(): Starting thread"));
     QStatus status = Thread::Start(this);
     QCC_DbgPrintf(("IpNameServiceImpl::Start(): Started"));
+    // printf("%s: m_mutex.Unlock()\n", __FUNCTION__);
     m_mutex.Unlock();
     return status;
 }
@@ -3322,6 +4633,7 @@ bool IpNameServiceImpl::Started()
 QStatus IpNameServiceImpl::Stop()
 {
     QCC_DbgPrintf(("IpNameServiceImpl::Stop()"));
+    // printf("%s: m_mutex.Lock()\n", __FUNCTION__);
     m_mutex.Lock();
     if (m_state != IMPL_SHUTDOWN) {
         m_state = IMPL_STOPPING;
@@ -3329,6 +4641,7 @@ QStatus IpNameServiceImpl::Stop()
     QCC_DbgPrintf(("IpNameServiceImpl::Stop(): Stopping thread"));
     QStatus status = Thread::Stop();
     QCC_DbgPrintf(("IpNameServiceImpl::Stop(): Stopped"));
+    // printf("%s: m_mutex.Unlock()\n", __FUNCTION__);
     m_mutex.Unlock();
     return status;
 }
@@ -3342,6 +4655,94 @@ QStatus IpNameServiceImpl::Join()
     QCC_DbgPrintf(("IpNameServiceImpl::Join(): Joined"));
     m_state = IMPL_SHUTDOWN;
     return status;
+}
+
+//
+// Count the number of bits set in a 32-bit word using one of the many
+// well-known high-performance algorithms for calculating Population Count while
+// determining Hamming Distance.  It's completely obscure and mostly
+// incomprehensible at first glance.  Google hamming distance or popcount if you
+// dare.
+//
+// This is a well-investigated operation so similar code snippets are widely
+// available on the web and are in the public domain.
+//
+// We use this method in the process of ensuring that only one bit is set in a
+// TransportMask.  This is because there must be a one-to-one correspondence
+// between a transport mask bit and a transport.
+//
+uint32_t IpNameServiceImpl::CountOnes(uint32_t data)
+{
+    QCC_DbgPrintf(("IpNameServiceImpl::CountOnes(0x%x)", data));
+
+    data = data - ((data >> 1) & 0x55555555);
+    data = (data & 0x33333333) + ((data >> 2) & 0x33333333);
+    uint32_t result = (((data + (data >> 4)) & 0x0F0F0F0F) * 0x01010101) >> 24;
+
+    QCC_DbgPrintf(("IpNameServiceImpl::CountOnes(): %d bits are set", result));
+    return result;
+}
+
+//
+// Convert a data word with one bit set to an index into a table corresponding
+// to that bit.  This uses one of the many well-known high performance
+// algorithms for counting the nunber of consecutive trailing zero bits in an
+// integer.  This is similar to finding log base two of the data word.  Google
+// consecutive trailing zero bits if you dare.
+//
+// This is a well-investigated operation so similar code snippets are widely
+// available on the web and are in the public domain.
+//
+// We use this method to convert from a transport mask to an index into a table
+// corresponding to some property of the transport that is using the name service.
+// We assume that the data has been verified to contain one bit set in the low
+// order word.
+//
+uint32_t IpNameServiceImpl::IndexFromBit(uint32_t data)
+{
+    QCC_DbgPrintf(("IpNameServiceImpl::IndexFromBit(0x%x)", data));
+
+    uint32_t c = 32;
+    data &= -signed(data);
+
+    if (data) --c;
+    if (data & 0x0000ffff) c -= 16;
+    if (data & 0x00ff00ff) c -= 8;
+    if (data & 0x0f0f0f0f) c -= 4;
+    if (data & 0x33333333) c -= 2;
+    if (data & 0x55555555) c -= 1;
+
+    //
+    // If the number of trailing bits that are set to zero is count, then the
+    // first set bit must be at position count + 1.  Since array indices are
+    // zero-based, the index into an array corresponding to the first set bit
+    // is count (index == number of trailing zero bits).
+    //
+    QCC_DbgPrintf(("IpNameServiceImpl::IndexFromBit(): Index is %d.", c));
+    return c;
+}
+
+//
+// Convert a data word with one bit set to an index into a table corresponding
+// to that bit.  This uses one of the many well-known high performance
+// algorithms for counting the nunber of consecutive trailing zero bits in an
+// integer.  This is similar to finding log base two of the data word.  Google
+// consecutive trailing zero bits if you dare.
+//
+// This is a well-investigated operation so similar code snippets are widely
+// available on the web and are in the public domain.
+//
+// We use this method to convert from a transport mask to an index into a table
+// corresponding to some property of the transport that is using the name service.
+// We assume that the data has been verified to contain one bit set in the low
+// order word.
+//
+TransportMask IpNameServiceImpl::MaskFromIndex(uint32_t index)
+{
+    QCC_DbgPrintf(("IpNameServiceImpl::MaskFromIndex(%d.)", index));
+    uint32_t result = 1 << index;
+    QCC_DbgPrintf(("IpNameServiceImpl::MaskFromIndex(): Bit is 0x%x", result));
+    return result;
 }
 
 } // namespace ajn

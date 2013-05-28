@@ -37,7 +37,7 @@
 #include <alljoyn/MsgArg.h>
 #include <alljoyn/version.h>
 
-#include <Status.h>
+#include <alljoyn/Status.h>
 
 
 #define QCC_MODULE "ALLJOYN"
@@ -82,7 +82,7 @@ static void SigIntHandler(int sig)
 
 class PingObject : public BusObject {
   public:
-    PingObject() : BusObject(*g_msgBus, ::org::alljoyn::jitter_test::Path) { }
+    PingObject() : BusObject(::org::alljoyn::jitter_test::Path) { }
 
     void TimedPing(const InterfaceDescription::Member* member, Message& msg)
     {
@@ -114,7 +114,7 @@ class PingThread : public qcc::Thread, BusObject {
   public:
     PingThread(uint32_t iterations, uint32_t delay) :
         qcc::Thread("PingThread"),
-        BusObject(*g_msgBus, ::org::alljoyn::jitter_test::Path),
+        BusObject(::org::alljoyn::jitter_test::Path),
         sessionId(0),
         iterations(iterations),
         delay(delay)
@@ -393,11 +393,7 @@ int main(int argc, char** argv)
     qcc::String clientArgs = env->Find("DBUS_STARTER_ADDRESS");
 
     if (clientArgs.empty()) {
-#ifdef _WIN32
-        clientArgs = env->Find("BUS_ADDRESS", "tcp:addr=127.0.0.1,port=9956");
-#else
-        clientArgs = env->Find("BUS_ADDRESS", "unix:abstract=alljoyn");
-#endif
+        clientArgs = env->Find("BUS_ADDRESS");
     }
 
     /* Create message bus */
@@ -421,7 +417,11 @@ int main(int argc, char** argv)
     g_msgBus->RegisterBusObject(pingObj);
 
     /* Connect to the daemon */
-    status = g_msgBus->Connect(clientArgs.c_str());
+    if (clientArgs.empty()) {
+        status = g_msgBus->Connect();
+    } else {
+        status = g_msgBus->Connect(clientArgs.c_str());
+    }
     if (ER_OK != status) {
         QCC_LogError(status, ("BusAttachment::Connect failed"));
         exit(0);
@@ -474,9 +474,8 @@ int main(int argc, char** argv)
 
     /* Clean up msg bus */
     if (g_msgBus) {
-        BusAttachment* deleteMe = g_msgBus;
+        delete g_msgBus;
         g_msgBus = NULL;
-        delete deleteMe;
     }
 
     printf("\n %s exiting with status %d (%s)\n", argv[0], status, QCC_StatusText(status));

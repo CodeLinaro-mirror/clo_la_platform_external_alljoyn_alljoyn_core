@@ -58,13 +58,34 @@ public enum class RequestNameType {
     DBUS_NAME_DO_NOT_QUEUE = DBUS_NAME_FLAG_DO_NOT_QUEUE
 };
 
+/// <summary>
+///The result of the asynchronous operation for joining a session
+/// </summary>
 public ref class JoinSessionResult sealed {
   public:
+    /// <summary>
+    ///The BusAttachment object that makes the call.
+    /// </summary>
     property BusAttachment ^ Bus;
+    /// <summary>
+    ///User defined context which will be passed as-is to callback.
+    /// </summary>
     property Platform::Object ^ Context;
+    /// <summary>
+    ///Optional listener called when session related events occur. May be NULL.
+    /// </summary>
     property SessionListener ^ Listener;
+    /// <summary>
+    ///Result of the operation. The value is ER_OK is the session is joined successfully.
+    /// </summary>
     property QStatus Status;
+    /// <summary>
+    ///The session id of the session joined.
+    /// </summary>
     property ajn::SessionId SessionId;
+    /// <summary>
+    ///Session options imposed by the session creator.
+    /// </summary>
     property SessionOpts ^ Opts;
 
   private:
@@ -117,11 +138,26 @@ public ref class JoinSessionResult sealed {
     qcc::Event _event;
 };
 
+/// <summary>
+///The result of the asynchronous operation for setting the link idle timeout
+/// </summary>
 public ref class SetLinkTimeoutResult sealed {
   public:
+    /// <summary>
+    ///The BusAttachment object that makes the call
+    /// </summary>
     property BusAttachment ^ Bus;
+    /// <summary>
+    ///User defined context which will be passed as-is to callback.
+    /// </summary>
     property Platform::Object ^ Context;
+    /// <summary>
+    ///Result of the operation. The value is ER_OK if the link timeout is set successfully.
+    /// </summary>
     property QStatus Status;
+    /// <summary>
+    ///The actual link idle timeout value.
+    /// </summary>
     property uint32_t Timeout;
 
   private:
@@ -348,7 +384,7 @@ public ref class BusAttachment sealed {
     /// multithreaded bus attachment.  These methods can be especially useful
     /// during shutdown, when the two separate threading systems need to be
     /// gracefully brought down together.
-    /// The BusAttachment methods Start(), Stop() and Join() all work together to
+    /// The BusAttachment methods Start(), StopAsync() and JoinSessionAsync() all work together to
     /// manage the autonomous activities that can happen in a BusAttachment.
     /// These activities are carried out by so-called hardware threads.  POSIX
     /// defines functions used to control hardware threads, which it calls
@@ -368,7 +404,7 @@ public ref class BusAttachment sealed {
     /// threads will still be *running* for some non-deterministic time.
     /// In order to wait until all of the threads have actually stopped, a
     /// blocking call is required.  In threading packages this is typically
-    /// called join, and our corresponding method is called Join().
+    /// called join, and our corresponding method is called JoinSessionAsync().
     /// A Start() method call should be thought of as mapping to a threading
     /// package start function.  it causes the activity threads in the
     /// BusAttachment to be spun up and gets the attachment ready to do its main
@@ -378,20 +414,20 @@ public ref class BusAttachment sealed {
     /// The Stop() method call should be thought of as mapping to a threading
     /// package stop function.  It asks the BusAttachment to begin shutting down
     /// its various threads of execution, but does not wait for any threads to exit.
-    /// A call to the Join() method should be thought of as mapping to a
+    /// A call to the JoinSessionAsync() method should be thought of as mapping to a
     /// threading package join function call.  It blocks and waits until all of
     /// the threads in the BusAttachment have in fact exited their Run functions,
     /// gone through the stopping state and have returned their status.  When
-    /// the Join() method returns, one may be assured that no threads are running
+    /// the JoinAsync() method returns, one may be assured that no threads are running
     /// in the bus attachment, and therefore there will be no callbacks in
     /// progress and no further callbacks will ever come out of a particular
     /// instance of a bus attachment.
-    /// It is important to understand that since Start(), Stop() and Join() map
+    /// It is important to understand that since Start(), StopAsync() and JoinSessionAsync() map
     /// to threads concepts and functions, one should not expect them to clean up
     /// any bus attachment state when they are called.  These functions are only
     /// present to help in orderly termination of complex threading systems.
-    /// <see cref="BusAttachment::Stop"/>
-    /// <see cref="BusAttachment::Join"/>
+    /// <see cref="BusAttachment::StopAsync"/>
+    /// <see cref="BusAttachment::JoinSessionAsync"/>
     /// </remarks>
     /// <exception cref="Platform::COMException">
     /// HRESULT will contain the AllJoyn error status code for the error.
@@ -422,20 +458,18 @@ public ref class BusAttachment sealed {
     /// <remarks>
     /// For more information see:
     /// <see cref="BusAttachment::Start"/>
-    /// <see cref="BusAttachment::Stop"/>
-    /// <see cref="BusAttachment::Join"/>
+    /// <see cref="BusAttachment::StopAsync"/>
     /// </remarks>
     /// <returns>True if the message bus has been started by a call to <see cref="Start"/>.</returns>
     bool IsStarted();
 
     /// <summary>
-    /// Determine if the bus attachment has been stopped by a call to <see cref="Stop"/>.
+    /// Determine if the bus attachment has been stopped by a call to <see cref="StopAsync"/>.
     /// </summary>
     /// <remarks>
     /// For more information see:
     /// <see cref="BusAttachment::Start"/>
-    /// <see cref="BusAttachment::Stop"/>
-    /// <see cref="BusAttachment::Join"/>
+    /// <see cref="BusAttachment::StopAsync"/>
     /// </remarks>
     /// <returns>True if the message bus has been started by a call to <see cref="Start"/>.</returns>
     bool IsStopping();
@@ -446,7 +480,7 @@ public ref class BusAttachment sealed {
     /// <param name="connectSpec">The transport connection spec used to connect.</param>
     /// <exception cref="Platform::COMException">
     /// Upon completion, Platform::COMException will be raised and a HRESULT will contain the AllJoyn
-    /// error status code if any error occured.
+    /// error status code if any error occurred.
     /// </exception>
     /// <returns>A handle to the async operation which can be used for synchronization.</returns>
     Windows::Foundation::IAsyncAction ^ ConnectAsync(Platform::String ^ connectSpec);
@@ -629,7 +663,7 @@ public ref class BusAttachment sealed {
     /// <remarks>
     /// The peer GUID associated with a bus name can be obtained by calling GetPeerGUID().
     /// </remarks>
-    /// <param name="guid">The guid of a remote authenticated peer.</param>
+    /// <param name="guid">The GUID of a remote authenticated peer.</param>
     /// <exception cref="Platform::COMException">
     /// HRESULT will contain the AllJoyn error status code for the error.
     /// #ER_BUS_KEY_UNAVAILABLE if there is no peer with the specified GUID.
@@ -784,7 +818,7 @@ public ref class BusAttachment sealed {
     void CancelAdvertiseName(Platform::String ^ name, TransportMaskType transports);
 
     /// <summary>
-    /// Register interest in a well-known name prefix for the purpose of discovery.
+    /// Register interest in a well-known name prefix for the purpose of discovery over transports included in TRANSPORT_ANY.
     /// </summary>
     /// <remarks>
     /// This method is a shortcut/helper that issues an org.alljoyn.Bus.FindAdvertisedName method call to the local daemon
@@ -801,9 +835,29 @@ public ref class BusAttachment sealed {
     void FindAdvertisedName(Platform::String ^ namePrefix);
 
     /// <summary>
-    /// Cancel interest in a well-known name prefix that was previously registered with FindAdvertisedName.
+    /// Register interest in a well-known name prefix for the purpose of discovery over over a set of transports.
     /// </summary>
     /// <remarks>
+    /// This method is a shortcut/helper that issues an org.alljoyn.Bus.FindAdvertisedName method call to the local daemon
+    /// and interprets the response.
+    /// </remarks>
+    /// <param name="namePrefix">Well-known name prefix that application is interested in receiving
+    /// BusListener::FoundAdvertisedName notifications about.
+    /// </param>
+    /// <param name="transports">Set of transports who will do well-known name discovery.
+    /// </param>
+    /// <exception cref="Platform::COMException">
+    /// HRESULT will contain the AllJoyn error status code for the error.
+    /// #ER_BUS_NOT_CONNECTED if a connection has not been made with a local bus.
+    /// Or other error status codes indicating the reason the operation failed.
+    /// </exception>
+    void FindAdvertisedNameByTransport(Platform::String ^ namePrefix, TransportMaskType transports);
+
+    /// <summary>
+    /// Cancel interest in a well-known name prefix that was previously registered with FindAdvertisedName over transports included in TRANSPORT_ANY.
+    /// </summary>
+    /// <remarks>
+    /// This method is equivalent to CancelFindAdvertisedName(namePrefix, TRANSPORT_ANY).
     /// This method is a shortcut/helper that issues an org.alljoyn.Bus.CancelFindAdvertisedName method
     /// call to the local daemon and interprets the response.
     /// </remarks>
@@ -816,6 +870,25 @@ public ref class BusAttachment sealed {
     /// Or other error status codes indicating the reason the operation failed.
     /// </exception>
     void CancelFindAdvertisedName(Platform::String ^ namePrefix);
+
+    /// <summary>
+    /// Cancel interest in a well-known name prefix that was previously registered with FindAdvertisedName over a set of transports.
+    /// </summary>
+    /// <remarks>
+    /// This method is a shortcut/helper that issues an org.alljoyn.Bus.CancelFindAdvertisedName method
+    /// call to the local daemon and interprets the response.
+    /// </remarks>
+    /// <param name="namePrefix">Well-known name prefix that application is no longer interested in receiving
+    /// BusListener::FoundAdvertisedName notifications about.
+    /// </param>
+    /// <param name="transports">Set of transports who will cancel well-known name discovery.
+    /// </param>
+    /// <exception cref="Platform::COMException">
+    /// HRESULT will contain the AllJoyn error status code for the error.
+    /// #ER_BUS_NOT_CONNECTED if a connection has not been made with a local bus.
+    /// Or other error status codes indicating the reason the operation failed.
+    /// </exception>
+    void CancelFindAdvertisedNameByTransport(Platform::String ^ namePrefix, TransportMaskType transports);
 
     /// <summary>
     /// Make a SessionPort available for external BusAttachments to join.
@@ -890,7 +963,7 @@ public ref class BusAttachment sealed {
     /// </summary>
     /// <remarks>
     /// Calling this method will override the listener set by a previous call to SetSessionListener or any
-    /// listener specified in JoinSession.
+    /// listener specified in JoinSessionAsync.
     /// </remarks>
     /// <param name="sessionId">The session id of an existing session.</param>
     /// <param name="listener">The SessionListener to associate with the session. May be NULL to clear previous listener.</param>
@@ -975,7 +1048,7 @@ public ref class BusAttachment sealed {
     /// GUID for a remote peer is only available if the remote peer has been authenticated.
     /// </remarks>
     /// <param name="name">Name of a remote peer or NULL to get the local (this application's) peer GUID.</param>
-    /// <param name="guid">Returns the guid for the local or remote peer depending on the value of name.</param>
+    /// <param name="guid">Returns the GUID for the local or remote peer depending on the value of name.</param>
     /// <exception cref="Platform::COMException">
     /// HRESULT will contain the AllJoyn error status code for the error.
     /// </exception>
@@ -984,10 +1057,34 @@ public ref class BusAttachment sealed {
     /// <summary>
     /// Compares two BusAttachment references
     /// </summary>
-    /// <param name="other">The Busattachment reference to compare.</param>
+    /// <param name="other">The BusAttachment reference to compare.</param>
     /// <returns>Returns true if this bus and the other bus are the same object.</returns>
     bool IsSameBusAttachment(BusAttachment ^ other);
 
+    /// <summary>
+    /// Notify AllJoyn that the application is suspending. Exclusively-held resource should be released so that other applications
+    /// will not be prevented from acquiring the resource.
+    /// </summary>
+    /// <remarks>
+    /// On WinRT, an application is suspended when it becomes invisible for 10 seconds. The application should register the event when
+    /// the application goes into suspending state, and call OnAppSuspend()in the event handler.
+    /// </remarks>
+    /// <exception cref="Platform::COMException">
+    /// HRESULT will contain the AllJoyn error status code for the error.
+    /// </exception>
+    void OnAppSuspend();
+
+    /// <summary>
+    /// Notify AllJoyn that the application is resuming so that it can re-acquire the resource that has been released when the application was suspended.
+    /// </summary>
+    /// <remarks>
+    /// On WinRT, an application is suspended when it becomes invisible for 10 seconds. And it is resumed when users switch it back.
+    /// The application should register the event when the application goes into resuming state, and call OnAppResume()in the event handler.
+    /// </remarks>
+    /// <exception cref="Platform::COMException">
+    /// HRESULT will contain the AllJoyn error status code for the error.
+    /// </exception>
+    void OnAppResume();
     /// <summary>
     /// Get a reference to the org.freedesktop.DBus proxy object.
     /// </summary>
@@ -1033,10 +1130,10 @@ public ref class BusAttachment sealed {
     }
 
     /// <summary>
-    /// Returns the current non-absolute milisecond real-time clock used internally by AllJoyn.
+    /// Returns the current non-absolute millisecond real-time clock used internally by AllJoyn.
     /// </summary>
     /// <remarks>
-    /// This value can be compared with the timestamps on messages to calculate the time since a timestamped message was sent.
+    /// This value can be compared with the timestamps on messages to calculate the time since a time stamped message was sent.
     /// </remarks>
     property uint32_t Timestamp
     {

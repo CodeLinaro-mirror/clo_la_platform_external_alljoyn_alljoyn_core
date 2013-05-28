@@ -25,12 +25,15 @@
  ******************************************************************************/
 
 #include <qcc/platform.h>
+
+#include <assert.h>
+
 #include <qcc/String.h>
 #include <alljoyn/InterfaceDescription.h>
 #include <alljoyn/MsgArg.h>
 #include <alljoyn/MessageReceiver.h>
 #include <alljoyn/Session.h>
-#include <Status.h>
+#include <alljoyn/Status.h>
 
 namespace ajn {
 
@@ -46,7 +49,7 @@ class MethodTable;
 class BusObject : public MessageReceiver {
 
     friend class MethodTable;
-    friend class LocalEndpoint;
+    friend class _LocalEndpoint;
 
   public:
 
@@ -68,12 +71,82 @@ class BusObject : public MessageReceiver {
     /**
      * %BusObject constructor.
      *
+     * See also these sample file(s): @n
+     * basic/basic_service.cc @n
+     * basic/signalConsumer_client.cc @n
+     * basic/signal_service.cc @n
+     * chat/android/jni/Chat_jni.cpp @n
+     * chat/linux/chat.cc @n
+     * FileTransfer/FileTransferClient.cc @n
+     * FileTransfer/FileTransferService.cc @n
+     * secure/DeskTopSharedKSService.cc @n
+     * simple/android/client/jni/Client_jni.cpp @n
+     * simple/android/service/jni/Service_jni.cpp @n
+     * windows/chat/ChatLib32/ChatClasses.cpp @n
+     * windows/PhotoChat/AllJoynBusLib/AllJoynConnection.cpp @n
+     * windows/PhotoChat/AllJoynBusLib/AllJoynConnection.h @n
+     * windows/Service/Service.cpp @n
+     *
+     * For Windows 8 see also these sample file(s): @n
+     * cpp/AllJoynStreaming/src/MediaSink.cc @n
+     * cpp/AllJoynStreaming/src/MediaSource.cc @n
+     * cpp/AllJoynStreaming/tests/csharp/MediaServerApp/MainPage.xaml.cs @n
+     * cpp/AllJoynStreaming/tests/javascript/ServerApp/js/alljoyn.js @n
+     * cpp/Basic/Basic_Client/BasicClient/MainPage.xaml.cpp @n
+     * cpp/Basic/Basic_Service/BasicService/AllJoynObjects.cpp @n
+     * cpp/Basic/Basic_Service/BasicService/MainPage.xaml.cpp @n
+     * cpp/Basic/Name_Change_Client/NameChangeClient/MainPage.xaml.cpp @n
+     * cpp/Basic/Signal_Service/SignalService/AllJoynObjects.cpp @n
+     * cpp/Basic/Signal_Service/SignalService/MainPage.xaml.cpp @n
+     * cpp/Chat/Chat/AllJoynObjects.cpp @n
+     * cpp/Chat/Chat/MainPage.xaml.cpp @n
+     * cpp/Secure/Secure/AllJoynObjects.cpp @n
+     * cpp/Secure/Secure/MainPage.xaml.cpp @n
+     * csharp/Basic/Basic_Client/BasicClient/MainPage.xaml.cs @n
+     * csharp/Basic/Basic_Service/BasicService/Common/BasicServiceBusObject.cs @n
+     * csharp/Basic/Basic_Service/BasicService/MainPage.xaml.cs @n
+     * csharp/Basic/Name_Change_Client/NameChangeClient/MainPage.xaml.cs @n
+     * csharp/Basic/Signal_Service/SignalService/Common/SignalServiceBusObject.cs @n
+     * csharp/Basic/Signal_Service/SignalService/MainPage.xaml.cs @n
+     * csharp/BusStress/BusStress/Common/ServiceBusObject.cs @n
+     * csharp/BusStress/BusStress/Common/StressOperation.cs @n
+     * csharp/chat/chat/Common/ChatSessionObject.cs @n
+     * csharp/chat/chat/MainPage.xaml.cs @n
+     * csharp/FileTransfer/Client/Common/FileTransferBusObject.cs @n
+     * csharp/FileTransfer/Client/MainPage.xaml.cs @n
+     * csharp/Secure/Secure/Common/Client.cs @n
+     * csharp/Secure/Secure/Common/SecureBusObject.cs @n
+     * csharp/Secure/Secure/Common/Service.cs @n
+     * csharp/Sessions/Sessions/Common/MyBusObject.cs @n
+     * csharp/Sessions/Sessions/Common/SessionOperations.cs @n
+     * javascript/Basic/Basic_Client/BasicClient/js/AlljoynObjects.js @n
+     * javascript/Basic/Basic_Client/BasicClient/js/BasicClient.js @n
+     * javascript/Basic/Basic_Service/BasicService/js/AlljoynObjects.js @n
+     * javascript/Basic/Basic_Service/BasicService/js/BasicService.js @n
+     * javascript/Basic/Basic_Service/BasicService/js/script1.js @n
+     * javascript/Basic/Name_Change_Client/NameChangeClient/js/AlljoynObjects.js @n
+     * javascript/Basic/Name_Change_Client/NameChangeClient/js/NameChangeClient.js @n
+     * javascript/Basic/Signal_Service/SignalService/js/AlljoynObjects.js @n
+     * javascript/Basic/Signal_Service/SignalService/js/SignalService.js @n
+     * javascript/chat/chat/js/alljoyn.js @n
+     * javascript/Secure/Secure/js/Client.js @n
+     * javascript/Secure/Secure/js/Service.js @n
+     *
+     * @param path           Object path for object.
+     * @param isPlaceholder  Place-holder objects are created by the bus itself and serve only
+     *                       as parent objects (in the object path sense) to other objects.
+     */
+    BusObject(const char* path, bool isPlaceholder = false);
+
+    /**
+     * %BusObject constructor (Deprecated).
+     *
      * @param bus            Bus that this object exists on.
      * @param path           Object path for object.
      * @param isPlaceholder  Place-holder objects are created by the bus itself and serve only
      *                       as parent objects (in the object path sense) to other objects.
      */
-    BusObject(BusAttachment& bus, const char* path, bool isPlaceholder = false);
+    QCC_DEPRECATED(BusObject(BusAttachment& bus, const char* path, bool isPlaceholder = false));
 
     /**
      * %BusObject destructor.
@@ -83,7 +156,8 @@ class BusObject : public MessageReceiver {
     /**
      * Emit PropertiesChanged to signal the bus that this property has been updated
      *
-     *  This is protected because JNI needs to be able to call it
+     *  This is protected because JNI needs to be able to call it.
+     *  BusObject must be registered before calling this method.
      *
      * @param ifcName   The name of the interface
      * @param propName  The name of the property being changed
@@ -98,7 +172,98 @@ class BusObject : public MessageReceiver {
      * @return a reference to the BusAttachment
      */
     const BusAttachment& GetBusAttachment() const
-    { return bus; }
+    {
+        assert(bus);
+        return *bus;
+    }
+
+    /**
+     * Send a signal.
+     *
+     * See also these sample file(s): @n
+     * basic/signalConsumer_client.cc @n
+     * basic/signal_service.cc @n
+     * chat/android/jni/Chat_jni.cpp @n
+     * chat/linux/chat.cc @n
+     * FileTransfer/FileTransferClient.cc @n
+     * FileTransfer/FileTransferService.cc @n
+     * windows/chat/ChatLib32/ChatClasses.cpp @n
+     * windows/chat/ChatLib32/ChatClasses.h @n
+     * windows/chat/ChatLib32/ChatLib32.cpp @n
+     * windows/PhotoChat/AllJoynBusLib/AllJoynBusLib.cpp @n
+     * windows/PhotoChat/AllJoynBusLib/AllJoynConnection.cpp @n
+     * windows/PhotoChat/AllJoynBusLib/AllJoynConnection.h
+     *
+     * For Windows 8 see also these sample file(s): @n
+     * cpp/AllJoynStreaming/src/MediaSource.cc @n
+     * cpp/Basic/Signal_Consumer_Client/SignalConsumerClient/AllJoynObjects.cpp @n
+     * cpp/Basic/Signal_Consumer_Client/SignalConsumerClient/MainPage.xaml.cpp @n
+     * cpp/Basic/Signal_Service/SignalService/AllJoynObjects.cpp @n
+     * cpp/Basic/Signal_Service/SignalService/MainPage.xaml.cpp @n
+     * cpp/Chat/Chat/AllJoynObjects.cpp @n
+     * cpp/Chat/Chat/AllJoynObjects.h @n
+     * csharp/Basic/Signal_Consumer_Client/SignalConsumerClient/Common/SignalConsumerBusListener.cs @n
+     * csharp/Basic/Signal_Consumer_Client/SignalConsumerClient/MainPage.xaml.cs @n
+     * csharp/Basic/Signal_Service/SignalService/Common/SignalServiceBusObject.cs @n
+     * csharp/chat/chat/Common/ChatSessionObject.cs @n
+     * csharp/chat/chat/MainPage.xaml.cs @n
+     * csharp/FileTransfer/Client/Common/FileTransferBusObject.cs @n
+     * csharp/Sessions/Sessions/Common/MyBusObject.cs @n
+     * csharp/Sessions/Sessions/Common/SessionOperations.cs @n
+     * csharp/Sessions/Sessions/MainPage.xaml.cs @n
+     * javascript/Basic/Signal_Consumer_Client/SignalConsumerClient/js/AlljoynObjects.js @n
+     * javascript/Basic/Signal_Consumer_Client/SignalConsumerClient/js/SignalConsumerClient.js @n
+     * javascript/Basic/Signal_Service/SignalService/js/AlljoynObjects.js @n
+     * javascript/chat/chat/js/alljoyn.js
+     *
+     * @param destination      The unique or well-known bus name or the signal recipient (NULL for broadcast signals)
+     * @param sessionId        A unique SessionId for this AllJoyn session instance. The session this message is for. For the signal to transmit outside of the
+     *                         current process this must be 0.
+     * @param signal           Interface member of signal being emitted.
+     * @param args             The arguments for the signal (can be NULL)
+     * @param numArgs          The number of arguments
+     * @param timeToLive       If non-zero this specifies the useful lifetime for this signal.
+     *                         For sessionless signals the units are seconds.
+     *                         For all other signals the units are milliseconds.
+     *                         If delivery of the signal is delayed beyond the timeToLive due to
+     *                         network congestion or other factors the signal may be discarded. There is
+     *                         no guarantee that expired signals will not still be delivered.
+     * @param flags            Logical OR of the message flags for this signals. The following flags apply to signals:
+     *                         - If ::ALLJOYN_FLAG_GLOBAL_BROADCAST is set broadcast signal (null destination) will be forwarded across bus-to-bus connections.
+     *                         - If ::ALLJOYN_FLAG_COMPRESSED is set the header is compressed for destinations that can handle header compression.
+     *                         - If ::ALLJOYN_FLAG_ENCRYPTED is set the message is authenticated and the payload if any is encrypted.
+     * @param msg              [OUT] If non-null, the sent signal message is returned to the caller.
+     * @return
+     *      - #ER_OK if successful
+     *      - #ER_BUS_OBJECT_NOT_REGISTERED if bus object has not yet been registered
+     *      - An error status otherwise
+     */
+    QStatus Signal(const char* destination,
+                   SessionId sessionId,
+                   const InterfaceDescription::Member& signal,
+                   const MsgArg* args = NULL,
+                   size_t numArgs = 0,
+                   uint16_t timeToLive = 0,
+                   uint8_t flags = 0,
+                   Message* msg = NULL);
+
+    /**
+     * Remove sessionless message sent from this object from local daemon's
+     * store/forward cache.
+     *
+     * @param serialNumber    Serial number of previously sent sessionless signal.
+     * @return   ER_OK if successful.
+     */
+    QStatus CancelSessionlessMessage(uint32_t serialNumber);
+
+    /**
+     * Remove sessionless message sent from this object from local daemon's
+     * store/forward cache.
+     *
+     * @param msg    Message to be removed.
+     * @return   ER_OK if successful.
+     */
+    QStatus CancelSessionlessMessage(const Message& msg) { return CancelSessionlessMessage(msg->GetCallSerial()); }
 
   protected:
 
@@ -112,16 +277,32 @@ class BusObject : public MessageReceiver {
     } MethodEntry;
 
     /** Bus associated with object */
-    BusAttachment& bus;
+    BusAttachment* bus;
 
     /**
      * Reply to a method call.
+     *
+     * See also these sample file(s): @n
+     * basic/basic_service.cc @n
+     * secure/DeskTopSharedKSService.cc @n
+     * simple/android/service/jni/Service_jni.cpp @n
+     * windows/PhotoChat/AllJoynBusLib/AllJoynConnection.cpp @n
+     * windows/Service/Service.cpp
+     *
+     * For Windows 8 see also these sample file(s): @n
+     * cpp/AllJoynStreaming/src/MediaSource.cc @n
+     * cpp/Basic/Basic_Service/BasicService/AllJoynObjects.cpp @n
+     * cpp/Secure/Secure/AllJoynObjects.cpp @n
+     * csharp/Basic/Basic_Service/BasicService/Common/BasicServiceBusObject.cs @n
+     * csharp/BusStress/BusStress/Common/ServiceBusObject.cs @n
+     * csharp/Secure/Secure/Common/SecureBusObject.cs
      *
      * @param msg      The method call message
      * @param args     The reply arguments (can be NULL)
      * @param numArgs  The number of arguments
      * @return
      *      - #ER_OK if successful
+     *      - #ER_BUS_OBJECT_NOT_REGISTERED if bus object has not yet been registered
      *      - An error status otherwise
      */
     QStatus MethodReply(const Message& msg, const MsgArg* args = NULL, size_t numArgs = 0);
@@ -129,11 +310,27 @@ class BusObject : public MessageReceiver {
     /**
      * Reply to a method call with an error message.
      *
+     * See also these sample file(s): @n
+     * basic/basic_service.cc @n
+     * secure/DeskTopSharedKSService.cc @n
+     * simple/android/service/jni/Service_jni.cpp @n
+     * windows/PhotoChat/AllJoynBusLib/AllJoynConnection.cpp @n
+     * windows/Service/Service.cpp @n
+     *
+     * For Windows 8 see also these sample file(s): @n
+     * cpp/AllJoynStreaming/src/MediaSource.cc @n
+     * cpp/Basic/Basic_Service/BasicService/AllJoynObjects.cpp @n
+     * cpp/Secure/Secure/AllJoynObjects.cpp @n
+     * csharp/Basic/Basic_Service/BasicService/Common/BasicServiceBusObject.cs @n
+     * csharp/BusStress/BusStress/Common/ServiceBusObject.cs @n
+     * csharp/Secure/Secure/Common/SecureBusObject.cs
+     *
      * @param msg              The method call message
      * @param error            The name of the error
      * @param errorMessage     An error message string
      * @return
      *      - #ER_OK if successful
+     *      - #ER_BUS_OBJECT_NOT_REGISTERED if bus object has not yet been registered
      *      - An error status otherwise
      */
     QStatus MethodReply(const Message& msg, const char* error, const char* errorMessage = NULL);
@@ -141,41 +338,29 @@ class BusObject : public MessageReceiver {
     /**
      * Reply to a method call with an error message.
      *
+     * See also these sample file(s): @n
+     * basic/basic_service.cc @n
+     * secure/DeskTopSharedKSService.cc @n
+     * simple/android/service/jni/Service_jni.cpp @n
+     * windows/PhotoChat/AllJoynBusLib/AllJoynConnection.cpp @n
+     * windows/Service/Service.cpp @n
+     *
+     * For Windows 8 see also these sample file(s): @n
+     * cpp/AllJoynStreaming/src/MediaSource.cc @n
+     * cpp/Basic/Basic_Service/BasicService/AllJoynObjects.cpp @n
+     * cpp/Secure/Secure/AllJoynObjects.cpp @n
+     * csharp/Basic/Basic_Service/BasicService/Common/BasicServiceBusObject.cs @n
+     * csharp/BusStress/BusStress/Common/ServiceBusObject.cs @n
+     * csharp/Secure/Secure/Common/SecureBusObject.cs
+     *
      * @param msg        The method call message
      * @param status     The status code for the error
      * @return
      *      - #ER_OK if successful
+     *      - #ER_BUS_OBJECT_NOT_REGISTERED if bus object has not yet been registered
      *      - An error status otherwise
      */
     QStatus MethodReply(const Message& msg, QStatus status);
-
-    /**
-     * Send a signal.
-     *
-     * @param destination      The unique or well-known bus name or the signal recipient (NULL for broadcast signals)
-     * @param sessionId        A unique SessionId for this AllJoyn session instance
-     * @param signal           Interface member of signal being emitted.
-     * @param args             The arguments for the signal (can be NULL)
-     * @param numArgs          The number of arguments
-     * @param timeToLive       If non-zero this specifies in milliseconds the useful lifetime for this
-     *                         signal. If delivery of the signal is delayed beyond the timeToLive due to
-     *                         network congestion or other factors the signal may be discarded. There is
-     *                         no guarantee that expired signals will not still be delivered.
-     * @param flags            Logical OR of the message flags for this signals. The following flags apply to signals:
-     *                         - If ::ALLJOYN_FLAG_GLOBAL_BROADCAST is set broadcast signal (null destination) will be forwarded across bus-to-bus connections.
-     *                         - If ::ALLJOYN_FLAG_COMPRESSED is set the header is compressed for destinations that can handle header compression.
-     *                         - If ::ALLJOYN_FLAG_ENCRYPTED is set the message is authenticated and the payload if any is encrypted.
-     * @return
-     *      - #ER_OK if successful
-     *      - An error status otherwise
-     */
-    QStatus Signal(const char* destination,
-                   SessionId sessionId,
-                   const InterfaceDescription::Member& signal,
-                   const MsgArg* args = NULL,
-                   size_t numArgs = 0,
-                   uint16_t timeToLive = 0,
-                   uint8_t flags = 0);
 
 
     /**
@@ -187,6 +372,39 @@ class BusObject : public MessageReceiver {
      *
      * Once an object is registered, it should not add any additional interfaces. Doing so would
      * confuse remote objects that may have already introspected this object.
+     *
+     * See also these sample file(s): @n
+     * basic/basic_client.cc @n
+     * basic/basic_service.cc @n
+     * basic/signalConsumer_client.cc @n
+     * basic/signal_service.cc @n
+     * chat/android/jni/Chat_jni.cpp @n
+     * chat/linux/chat.cc @n
+     * FileTransfer/FileTransferClient.cc @n
+     * FileTransfer/FileTransferService.cc @n
+     * secure/DeskTopSharedKSClient.cc @n
+     * secure/DeskTopSharedKSService.cc @n
+     * simple/android/client/jni/Client_jni.cpp @n
+     * simple/android/service/jni/Service_jni.cpp @n
+     * windows/chat/ChatLib32/ChatClasses.cpp @n
+     * windows/Client/Client.cpp @n
+     * windows/PhotoChat/AllJoynBusLib/AllJoynConnection.cpp @n
+     * windows/Service/Service.cpp
+     *
+     * For Windows 8 see also these sample file(s): @n
+     * cpp/AllJoynStreaming/src/MediaSource.cc @n
+     * cpp/Basic/Basic_Service/BasicService/AllJoynObjects.cpp @n
+     * cpp/Basic/Signal_Service/SignalService/AllJoynObjects.cpp @n
+     * cpp/Chat/Chat/AllJoynObjects.cpp @n
+     * cpp/Secure/Secure/AllJoynObjects.cpp @n
+     * csharp/Basic/Basic_Service/BasicService/Common/BasicServiceBusObject.cs @n
+     * csharp/Basic/Signal_Service/SignalService/Common/SignalServiceBusObject.cs @n
+     * csharp/BusStress/BusStress/Common/ServiceBusObject.cs @n
+     * csharp/chat/chat/Common/ChatSessionObject.cs @n
+     * csharp/FileTransfer/Client/Common/FileTransferBusObject.cs @n
+     * csharp/Secure/Secure/Common/Client.cs @n
+     * csharp/Secure/Secure/Common/SecureBusObject.cs @n
+     * csharp/Sessions/Sessions/Common/MyBusObject.cs
      *
      * @param iface  The interface to add
      *
@@ -200,6 +418,14 @@ class BusObject : public MessageReceiver {
     /**
      * Add a method handler to this object. The interface for the method handler must have already
      * been added by calling AddInterface().
+     *
+     * For Windows 8 see also these sample file(s): @n
+     * cpp/AllJoynStreaming/src/MediaSource.cc @n
+     * cpp/Basic/Basic_Service/BasicService/AllJoynObjects.cpp @n
+     * cpp/Secure/Secure/AllJoynObjects.cpp @n
+     * csharp/Basic/Basic_Service/BasicService/Common/BasicServiceBusObject.cs @n
+     * csharp/BusStress/BusStress/Common/ServiceBusObject.cs @n
+     * csharp/Secure/Secure/Common/SecureBusObject.cs
      *
      * @param member   Interface member implemented by handler.
      * @param handler  Method handler.
@@ -215,6 +441,13 @@ class BusObject : public MessageReceiver {
     /**
      * Convenience method used to add a set of method handers at once.
      *
+     * See also these sample file(s): @n
+     * basic/basic_service.cc @n
+     * secure/DeskTopSharedKSService.cc @n
+     * simple/android/service/jni/Service_jni.cpp @n
+     * windows/PhotoChat/AllJoynBusLib/AllJoynConnection.cpp @n
+     * windows/Service/Service.cpp
+     *
      * @param entries      Array of MehtodEntry
      * @param numEntries   Number of entries in array.
      *
@@ -227,7 +460,15 @@ class BusObject : public MessageReceiver {
     /**
      * Handle a bus request to read a property from this object.
      * BusObjects that implement properties should override this method.
-     * The default version simply returns ER_BUS_NO_SUCH_PROPERTY
+     * The default version simply returns ER_BUS_NO_SUCH_PROPERTY.
+     *
+     * See also these sample file(s): @n
+     * basic/signal_service.cc @n
+     * FileTransfer/FileTransferClient.cc
+     *
+     * For Windows 8 see also these sample file(s): @n
+     * cpp/AllJoynStreaming/inc/MediaSource.h @n
+     * cpp/AllJoynStreaming/src/MediaSource.cc
      *
      * @param ifcName    Identifies the interface that the property is defined on
      * @param propName  Identifies the the property to get
@@ -241,6 +482,24 @@ class BusObject : public MessageReceiver {
      * Handle a bus attempt to write a property value to this object.
      * BusObjects that implement properties should override this method.
      * This default version just replies with ER_BUS_NO_SUCH_PROPERTY
+     *
+     * See also these sample file(s): @n
+     * basic/basic_client.cc @n
+     * basic/signal_service.cc @n
+     * chat/android/jni/Chat_jni.cpp @n
+     * FileTransfer/FileTransferService.cc @n
+     * secure/DeskTopSharedKSClient.cc @n
+     * windows/Client/Client.cpp @n
+     * windows/PhotoChat/AllJoynBusLib/AllJoynBusLib.cpp @n
+     * windows/Service/Service.cpp
+     *
+     * For Windows 8 see also these sample file(s): @n
+     * csharp/Basic/Basic_Client/BasicClient/Common/BasicClientBusListener.cs @n
+     * csharp/Basic/Basic_Client/BasicClient/Common/Class1.cs @n
+     * csharp/Basic/Name_Change_Client/NameChangeClient/Common/NameChangeBusListener.cs @n
+     * csharp/Basic/Signal_Consumer_Client/SignalConsumerClient/Common/SignalConsumerBusListener.cs @n
+     * csharp/BusStress/BusStress/Common/ClientBusListener.cs @n
+     * csharp/Secure/Secure/MainPage.xaml.cs
      *
      * @param ifcName    Identifies the interface that the property is defined on
      * @param propName  Identifies the the property to set
@@ -265,6 +524,13 @@ class BusObject : public MessageReceiver {
     /**
      * Called by the message bus when the object has been successfully registered. The object can
      * perform any initialization such as adding match rules at this time.
+     *
+     * See also these sample file(s): @n
+     * basic/basic_service.cc @n
+     * chat/android/jni/Chat_jni.cpp @n
+     * secure/DeskTopSharedKSService.cc @n
+     * simple/android/service/jni/Service_jni.cpp @n
+     * windows/Service/Service.cpp @n
      */
     virtual void ObjectRegistered(void) { }
 
@@ -356,11 +622,12 @@ class BusObject : public MessageReceiver {
      * This utility method is called by the bus during object registration.
      * Do not call this object explicitly.
      *
+     * @param bus  BusAttachement to associate with BusObject.
      * @return
      *      - #ER_OK if all the methods were added
      *      - #ER_BUS_NO_SUCH_INTERFACE is method can not be added because interface does not exist.
      */
-    QStatus DoRegistration();
+    QStatus DoRegistration(BusAttachment& bus);
 
     /**
      * Returns true if this object implements the given interface.
@@ -431,8 +698,6 @@ class BusObject : public MessageReceiver {
 
     /** true if object is a placeholder (i.e. only exists to be the parent of a more meaningful object instance) */
     bool isPlaceholder;
-
-
 };
 
 }

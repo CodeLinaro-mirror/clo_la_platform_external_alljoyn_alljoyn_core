@@ -4,7 +4,7 @@
  */
 
 /******************************************************************************
- * Copyright 2010-2012, Qualcomm Innovation Center, Inc.
+ * Copyright 2010-2013, Qualcomm Innovation Center, Inc.
  *
  *    Licensed under the Apache License, Version 2.0 (the "License");
  *    you may not use this file except in compliance with the License.
@@ -39,7 +39,7 @@
 
 #include <alljoyn/version.h>
 
-#include <Status.h>
+#include <alljoyn/Status.h>
 
 #include "Transport.h"
 #include "TCPTransport.h"
@@ -81,12 +81,17 @@ static const char defaultConfig[] =
     "  <limit auth_timeout=\"32768\"/>"
     "  <limit max_incomplete_connections=\"16\"/>"
     "  <limit max_completed_connections=\"64\"/>"
+    "  <limit max_untrusted_clients=\"0\"/>"
+    "  <property restrict_untrusted_clients=\"true\"/>"
     "  <ip_name_service>"
     "    <property interfaces=\"*\"/>"
     "    <property disable_directed_broadcast=\"false\"/>"
     "    <property enable_ipv4=\"true\"/>"
     "    <property enable_ipv6=\"true\"/>"
     "  </ip_name_service>"
+    "  <tcp>"
+//    "    <property router_advertisement_prefix=\"org.alljoyn.BusNode.\"/>"
+    "  </tcp>"
     "  <ice>"
     "    <limit max_incomplete_connections=\"16\"/>"
     "    <limit max_completed_connections=\"64\"/>"
@@ -183,7 +188,7 @@ OptParse::ParseResultCode OptParse::ParseResult()
 
         if (arg.compare("--version") == 0) {
             printf("AllJoyn Message Bus Daemon version: %s\n"
-                   "Copyright (c) 2009-2012 Qualcomm Innovation Center, Inc.\n"
+                   "Copyright (c) 2009-2013 Qualcomm Innovation Center, Inc.\n"
                    "Licensed under Apache2.0: http://www.apache.org/licenses/LICENSE-2.0.html\n"
                    "\n"
                    "Build: %s\n", ajn::GetVersion(), GetBuildInfo());

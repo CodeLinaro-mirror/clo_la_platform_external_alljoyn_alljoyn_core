@@ -32,9 +32,11 @@
 #include <alljoyn/Session.h>
 
 #include "BusInternal.h"
+#include "BusController.h"
 #include "RemoteEndpoint.h"
 #include "Router.h"
 #include "DaemonConfig.h"
+#include "DaemonRouter.h"
 #include "ns/IpNameService.h"
 #include "TCPTransport.h"
 
@@ -394,11 +396,16 @@ namespace ajn {
  */
 const char* TCPTransport::TransportName = "tcp";
 
+/**
+ * Default router advertisement prefix.
+ */
+const char* const TCPTransport::ALLJOYN_DEFAULT_ROUTER_ADVERTISEMENT_PREFIX = "org.alljoyn.BusNode.";
+
 /*
  * An endpoint class to handle the details of authenticating a connection in a
  * way that avoids denial of service attacks.
  */
-class TCPEndpoint : public RemoteEndpoint {
+class _TCPEndpoint : public _RemoteEndpoint {
   public:
     /**
      * There are three threads that can be running around in this data
@@ -432,6 +439,7 @@ class TCPEndpoint : public RemoteEndpoint {
         EP_ILLEGAL = 0,
         EP_INITIALIZED,      /**< This endpoint structure has been allocated but not used */
         EP_FAILED,           /**< Starting the RX and TX threads has failed and this endpoint is not usable */
+        EP_STARTING,          /**< The RX and TX threads are being started */
         EP_STARTED,          /**< The RX and TX threads have been started (they work as a unit) */
         EP_STOPPING,         /**< The RX and TX threads are stopping (have run ThreadExit) but have not been joined */
         EP_DONE              /**< The RX and TX threads have been shut down and joined */
@@ -451,26 +459,26 @@ class TCPEndpoint : public RemoteEndpoint {
         SIDE_PASSIVE         /**< This endpoint is the passive side of a connection */
     };
 
-    TCPEndpoint(TCPTransport* transport,
-                BusAttachment& bus,
-                bool incoming,
-                const qcc::String connectSpec,
-                qcc::SocketFd sock,
-                const qcc::IPAddress& ipAddr,
-                uint16_t port)
-        : RemoteEndpoint(bus, incoming, connectSpec, &m_stream, "tcp"),
+    _TCPEndpoint(TCPTransport* transport,
+                 BusAttachment& bus,
+                 bool incoming,
+                 const qcc::String connectSpec,
+                 qcc::SocketFd sock,
+                 const qcc::IPAddress& ipAddr,
+                 uint16_t port) :
+        _RemoteEndpoint(bus, incoming, connectSpec, &m_stream, "tcp"),
         m_transport(transport),
         m_sideState(SIDE_INITIALIZED),
         m_authState(AUTH_INITIALIZED),
         m_epState(EP_INITIALIZED),
         m_tStart(qcc::Timespec(0)),
-        m_authThread(this, transport),
+        m_authThread(this),
         m_stream(sock),
         m_ipAddr(ipAddr),
         m_port(port),
         m_wasSuddenDisconnect(!incoming) { }
 
-    virtual ~TCPEndpoint() { }
+    virtual ~_TCPEndpoint() { }
 
     void SetStartTime(qcc::Timespec tStart) { m_tStart = tStart; }
     qcc::Timespec GetStartTime(void) { return m_tStart; }
@@ -512,6 +520,11 @@ class TCPEndpoint : public RemoteEndpoint {
         m_epState = EP_FAILED;
     }
 
+    void SetEpStarting(void)
+    {
+        m_epState = EP_STARTING;
+    }
+
     void SetEpStarted(void)
     {
         m_epState = EP_STARTED;
@@ -519,7 +532,7 @@ class TCPEndpoint : public RemoteEndpoint {
 
     void SetEpStopping(void)
     {
-        assert(m_epState == EP_STARTED);
+        assert(m_epState == EP_STARTING || m_epState == EP_STARTED || m_epState == EP_STOPPING);
         m_epState = EP_STOPPING;
     }
 
@@ -538,13 +551,13 @@ class TCPEndpoint : public RemoteEndpoint {
         if (linkTimeout > 0) {
             uint32_t to = max(linkTimeout, TCP_LINK_TIMEOUT_MIN_LINK_TIMEOUT);
             to -= TCP_LINK_TIMEOUT_PROBE_RESPONSE_DELAY * TCP_LINK_TIMEOUT_PROBE_ATTEMPTS;
-            status = RemoteEndpoint::SetLinkTimeout(to, TCP_LINK_TIMEOUT_PROBE_RESPONSE_DELAY, TCP_LINK_TIMEOUT_PROBE_ATTEMPTS);
+            status = _RemoteEndpoint::SetLinkTimeout(to, TCP_LINK_TIMEOUT_PROBE_RESPONSE_DELAY, TCP_LINK_TIMEOUT_PROBE_ATTEMPTS);
             if ((status == ER_OK) && (to > 0)) {
                 linkTimeout = to + TCP_LINK_TIMEOUT_PROBE_RESPONSE_DELAY * TCP_LINK_TIMEOUT_PROBE_ATTEMPTS;
             }
 
         } else {
-            RemoteEndpoint::SetLinkTimeout(0, 0, 0);
+            _RemoteEndpoint::SetLinkTimeout(0, 0, 0);
         }
         return status;
     }
@@ -564,14 +577,14 @@ class TCPEndpoint : public RemoteEndpoint {
   private:
     class AuthThread : public qcc::Thread {
       public:
-        AuthThread(TCPEndpoint* conn, TCPTransport* trans) : Thread("auth"), m_transport(trans) { }
+        AuthThread(_TCPEndpoint* ep) : Thread("auth"), m_endpoint(ep)  { }
       private:
         virtual qcc::ThreadReturn STDCALL Run(void* arg);
 
-        TCPTransport* m_transport;
+        _TCPEndpoint* m_endpoint;
     };
 
-    TCPTransport* m_transport;  /**< The server holding the connection */
+    TCPTransport* m_transport;        /**< The server holding the connection */
     volatile SideState m_sideState;   /**< Is this an active or passive connection */
     volatile AuthState m_authState;   /**< The state of the endpoint authentication process */
     volatile EndpointState m_epState; /**< The state of the endpoint authentication process */
@@ -583,7 +596,7 @@ class TCPEndpoint : public RemoteEndpoint {
     bool m_wasSuddenDisconnect;       /**< If true, assumption is that any disconnect is unexpected due to lower level error */
 };
 
-QStatus TCPEndpoint::Authenticate(void)
+QStatus _TCPEndpoint::Authenticate(void)
 {
     QCC_DbgTrace(("TCPEndpoint::Authenticate()"));
     /*
@@ -596,7 +609,7 @@ QStatus TCPEndpoint::Authenticate(void)
     return status;
 }
 
-void TCPEndpoint::AuthStop(void)
+void _TCPEndpoint::AuthStop(void)
 {
     QCC_DbgTrace(("TCPEndpoint::AuthStop()"));
 
@@ -613,7 +626,7 @@ void TCPEndpoint::AuthStop(void)
     m_authThread.Stop();
 }
 
-void TCPEndpoint::AuthJoin(void)
+void _TCPEndpoint::AuthJoin(void)
 {
     QCC_DbgTrace(("TCPEndpoint::AuthJoin()"));
 
@@ -626,13 +639,11 @@ void TCPEndpoint::AuthJoin(void)
     m_authThread.Join();
 }
 
-void* TCPEndpoint::AuthThread::Run(void* arg)
+void* _TCPEndpoint::AuthThread::Run(void* arg)
 {
     QCC_DbgTrace(("TCPEndpoint::AuthThread::Run()"));
 
-    TCPEndpoint* conn = reinterpret_cast<TCPEndpoint*>(arg);
-
-    conn->m_authState = AUTH_AUTHENTICATING;
+    m_endpoint->m_authState = AUTH_AUTHENTICATING;
 
     /*
      * We're running an authentication process here and we are cooperating with
@@ -680,9 +691,8 @@ void* TCPEndpoint::AuthThread::Run(void* arg)
      * out-of-band capabilities, but is discarded here.  We do this here since
      * it involves a read that can block.
      */
-    QStatus status = conn->m_stream.PullBytes(&byte, 1, nbytes);
+    QStatus status = m_endpoint->m_stream.PullBytes(&byte, 1, nbytes);
     if ((status != ER_OK) || (nbytes != 1) || (byte != 0)) {
-        conn->m_stream.Close();
         QCC_LogError(status, ("Failed to read first byte from stream"));
 
         /*
@@ -701,21 +711,33 @@ void* TCPEndpoint::AuthThread::Run(void* arg)
          * authentication thread) without being worried about blocking since the
          * next thing we do is exit.
          */
-        conn->m_authState = AUTH_FAILED;
+        m_endpoint->m_authState = AUTH_FAILED;
         return (void*)ER_FAIL;
     }
 
     /* Initialized the features for this endpoint */
-    conn->GetFeatures().isBusToBus = false;
-    conn->GetFeatures().isBusToBus = false;
-    conn->GetFeatures().handlePassing = false;
+    m_endpoint->GetFeatures().isBusToBus = false;
+    m_endpoint->GetFeatures().isBusToBus = false;
+    m_endpoint->GetFeatures().handlePassing = false;
 
     /* Run the actual connection authentication code. */
     qcc::String authName;
     qcc::String redirection;
-    status = conn->Establish("ANONYMOUS", authName, redirection);
+    DaemonRouter& router = reinterpret_cast<DaemonRouter&>(m_endpoint->m_transport->m_bus.GetInternal().GetRouter());
+    AuthListener* authListener = router.GetBusController()->GetAuthListener();
+    /* Since the TCPTransport allows untrusted clients, it must implement UntrustedClientStart and
+     * UntrustedClientExit.
+     * As a part of Establish, the endpoint can call the Transport's UntrustedClientStart method if
+     * it is an untrusted client, so the transport MUST call m_endpoint->SetListener before calling Establish
+     * Note: This is only required on the accepting end i.e. for incoming endpoints.
+     */
+    m_endpoint->SetListener(m_endpoint->m_transport);
+    if (authListener) {
+        status = m_endpoint->Establish("ALLJOYN_PIN_KEYX ANONYMOUS", authName, redirection, authListener);
+    } else {
+        status = m_endpoint->Establish("ANONYMOUS", authName, redirection, authListener);
+    }
     if (status != ER_OK) {
-        conn->m_stream.Close();
         QCC_LogError(status, ("Failed to establish TCP endpoint"));
 
         /*
@@ -734,7 +756,7 @@ void* TCPEndpoint::AuthThread::Run(void* arg)
          * authentication thread) without being worried about blocking since the
          * next thing we do is exit.
          */
-        conn->m_authState = AUTH_FAILED;
+        m_endpoint->m_authState = AUTH_FAILED;
         return (void*)status;
     }
 
@@ -742,7 +764,8 @@ void* TCPEndpoint::AuthThread::Run(void* arg)
      * Tell the transport that the authentication has succeeded and that it can
      * now bring the connection up.
      */
-    conn->m_transport->Authenticated(conn);
+    TCPEndpoint tcpEp = TCPEndpoint::wrap(m_endpoint);
+    m_endpoint->m_transport->Authenticated(tcpEp);
 
     QCC_DbgTrace(("TCPEndpoint::AuthThread::Run(): Returning"));
 
@@ -762,15 +785,17 @@ void* TCPEndpoint::AuthThread::Run(void* arg)
      * that we are exiting now and so it can Join() the authentication thread
      * without being worried about blocking since the next thing we do is exit.
      */
-    conn->m_authState = AUTH_SUCCEEDED;
+    m_endpoint->m_authState = AUTH_SUCCEEDED;
     return (void*)status;
 }
 
 TCPTransport::TCPTransport(BusAttachment& bus)
     : Thread("TCPTransport"), m_bus(bus), m_stopping(false), m_listener(0),
     m_foundCallback(m_listener),
-    m_isAdvertising(false), m_isDiscovering(false), m_isListening(false), m_isNsEnabled(false),
-    m_listenPort(0), m_nsReleaseCount(0)
+    m_isAdvertising(false), m_isDiscovering(false), m_isListening(false),
+    m_isNsEnabled(false), m_reload(false),
+    m_listenPort(0), m_nsReleaseCount(0),
+    m_maxUntrustedClients(0), m_numUntrustedClients(0)
 {
     QCC_DbgTrace(("TCPTransport::TCPTransport()"));
     /*
@@ -787,10 +812,15 @@ TCPTransport::~TCPTransport()
     Join();
 }
 
-void TCPTransport::Authenticated(TCPEndpoint* conn)
+void TCPTransport::Authenticated(TCPEndpoint& conn)
 {
     QCC_DbgTrace(("TCPTransport::Authenticated()"));
-
+    /*
+     * If the transport is stopping, dont start the Tx and RxThreads.
+     */
+    if (m_stopping == true) {
+        return;
+    }
     /*
      * If Authenticated() is being called, it is as a result of the
      * authentication thread telling us that it has succeeded.  What we need to
@@ -804,7 +834,7 @@ void TCPTransport::Authenticated(TCPEndpoint* conn)
      */
     m_endpointListLock.Lock(MUTEX_CONTEXT);
 
-    set<TCPEndpoint*>::iterator i = find(m_authList.begin(), m_authList.end(), conn);
+    set<TCPEndpoint>::iterator i = find(m_authList.begin(), m_authList.end(), conn);
     assert(i != m_authList.end() && "TCPTransport::Authenticated(): Conn not on m_authList");
 
     /*
@@ -818,6 +848,9 @@ void TCPTransport::Authenticated(TCPEndpoint* conn)
     m_endpointListLock.Unlock(MUTEX_CONTEXT);
 
     conn->SetListener(this);
+
+    conn->SetEpStarting();
+
     QStatus status = conn->Start();
     if (status != ER_OK) {
         QCC_LogError(status, ("TCPTransport::Authenticated(): Failed to start TCP endpoint"));
@@ -960,8 +993,9 @@ QStatus TCPTransport::Stop(void)
      * data structure.  We call Stop() to stop that thread from running.  The
      * endpoint Rx and Tx threads will not be running yet.
      */
-    for (set<TCPEndpoint*>::iterator i = m_authList.begin(); i != m_authList.end(); ++i) {
-        (*i)->AuthStop();
+    for (set<TCPEndpoint>::iterator i = m_authList.begin(); i != m_authList.end(); ++i) {
+        TCPEndpoint ep = *i;
+        ep->AuthStop();
     }
 
     /*
@@ -972,8 +1006,9 @@ QStatus TCPTransport::Stop(void)
      * the connnection is on the m_endpointList, we know that the authentication
      * thread has handed off responsibility.
      */
-    for (set<TCPEndpoint*>::iterator i = m_endpointList.begin(); i != m_endpointList.end(); ++i) {
-        (*i)->Stop();
+    for (set<TCPEndpoint>::iterator i = m_endpointList.begin(); i != m_endpointList.end(); ++i) {
+        TCPEndpoint ep = *i;
+        ep->Stop();
     }
 
     m_endpointListLock.Unlock(MUTEX_CONTEXT);
@@ -1030,13 +1065,12 @@ QStatus TCPTransport::Join(void)
      * authentication threads in a previously required Stop().  We need to
      * Join() all of these auth threads here.
      */
-    set<TCPEndpoint*>::iterator it = m_authList.begin();
+    set<TCPEndpoint>::iterator it = m_authList.begin();
     while (it != m_authList.end()) {
-        TCPEndpoint* ep = *it;
+        TCPEndpoint ep = *it;
         m_authList.erase(it);
         m_endpointListLock.Unlock(MUTEX_CONTEXT);
         ep->AuthJoin();
-        delete ep;
         m_endpointListLock.Lock(MUTEX_CONTEXT);
         it = m_authList.upper_bound(ep);
     }
@@ -1050,11 +1084,10 @@ QStatus TCPTransport::Join(void)
      */
     it = m_endpointList.begin();
     while (it != m_endpointList.end()) {
-        TCPEndpoint* ep = *it;
+        TCPEndpoint ep = *it;
         m_endpointList.erase(it);
         m_endpointListLock.Unlock(MUTEX_CONTEXT);
         ep->Join();
-        delete ep;
         m_endpointListLock.Lock(MUTEX_CONTEXT);
         it = m_endpointList.upper_bound(ep);
     }
@@ -1271,7 +1304,7 @@ QStatus TCPTransport::GetListenAddresses(const SessionOpts& opts, std::vector<qc
     return ER_OK;
 }
 
-void TCPTransport::EndpointExit(RemoteEndpoint* ep)
+void TCPTransport::EndpointExit(RemoteEndpoint& ep)
 {
     /*
      * This is a callback driven from the remote endpoint thread exit function.
@@ -1286,10 +1319,7 @@ void TCPTransport::EndpointExit(RemoteEndpoint* ep)
      * Connect()ing thread and may be reported through EndpointExit.
      */
     QCC_DbgTrace(("TCPTransport::EndpointExit()"));
-
-    TCPEndpoint* tep = static_cast<TCPEndpoint*>(ep);
-    assert(tep);
-
+    TCPEndpoint tep = TCPEndpoint::cast(ep);
     /*
      * The endpoint can exit if it was asked to by us in response to a
      * Disconnect() from higher level code, or if it got an error from the
@@ -1332,12 +1362,12 @@ void TCPTransport::ManageEndpoints(Timespec tTimeout)
      * any that are no longer running or are taking too long to authenticate
      * (we assume a denial of service attack in this case).
      */
-    set<TCPEndpoint*>::iterator i = m_authList.begin();
+    set<TCPEndpoint>::iterator i = m_authList.begin();
     while (i != m_authList.end()) {
-        TCPEndpoint* ep = *i;
-        TCPEndpoint::AuthState authState = ep->GetAuthState();
+        TCPEndpoint ep = *i;
+        _TCPEndpoint::AuthState authState = ep->GetAuthState();
 
-        if (authState == TCPEndpoint::AUTH_FAILED) {
+        if (authState == _TCPEndpoint::AUTH_FAILED) {
             /*
              * The endpoint has failed authentication and the auth thread is
              * gone or is going away.  Since it has failed there is no way this
@@ -1348,7 +1378,6 @@ void TCPTransport::ManageEndpoints(Timespec tTimeout)
             m_authList.erase(i);
             m_endpointListLock.Unlock(MUTEX_CONTEXT);
             ep->AuthJoin();
-            delete ep;
             m_endpointListLock.Lock(MUTEX_CONTEXT);
             i = m_authList.upper_bound(ep);
             continue;
@@ -1382,22 +1411,22 @@ void TCPTransport::ManageEndpoints(Timespec tTimeout)
      */
     i = m_endpointList.begin();
     while (i != m_endpointList.end()) {
-        TCPEndpoint* ep = *i;
+        TCPEndpoint ep = *i;
 
         /*
          * We are only managing passive connections here, or active connections
          * that are done and are explicitly ready to be cleaned up.
          */
-        TCPEndpoint::SideState sideState = ep->GetSideState();
-        if (sideState == TCPEndpoint::SIDE_ACTIVE) {
+        _TCPEndpoint::SideState sideState = ep->GetSideState();
+        if (sideState == _TCPEndpoint::SIDE_ACTIVE) {
             ++i;
             continue;
         }
 
-        TCPEndpoint::AuthState authState = ep->GetAuthState();
-        TCPEndpoint::EndpointState endpointState = ep->GetEpState();
+        _TCPEndpoint::AuthState authState = ep->GetAuthState();
+        _TCPEndpoint::EndpointState endpointState = ep->GetEpState();
 
-        if (authState == TCPEndpoint::AUTH_SUCCEEDED) {
+        if (authState == _TCPEndpoint::AUTH_SUCCEEDED) {
             /*
              * The endpoint has succeeded authentication and the auth thread is
              * gone or is going away.  Take this opportunity to join the auth
@@ -1424,11 +1453,8 @@ void TCPTransport::ManageEndpoints(Timespec tTimeout)
          * it.  Since the threads were never started, they must not be
          * joined.
          */
-        if (endpointState == TCPEndpoint::EP_FAILED) {
+        if (endpointState == _TCPEndpoint::EP_FAILED) {
             m_endpointList.erase(i);
-            m_endpointListLock.Unlock(MUTEX_CONTEXT);
-            delete ep;
-            m_endpointListLock.Lock(MUTEX_CONTEXT);
             i = m_endpointList.upper_bound(ep);
             continue;
         }
@@ -1445,11 +1471,10 @@ void TCPTransport::ManageEndpoints(Timespec tTimeout)
          * the endpoint Join() to join the TX and RX threads and not
          * the endpoint AuthJoin() to join the auth thread.
          */
-        if (endpointState == TCPEndpoint::EP_STOPPING) {
+        if (endpointState == _TCPEndpoint::EP_STOPPING) {
             m_endpointList.erase(i);
             m_endpointListLock.Unlock(MUTEX_CONTEXT);
             ep->Join();
-            delete ep;
             m_endpointListLock.Lock(MUTEX_CONTEXT);
             i = m_endpointList.upper_bound(ep);
             continue;
@@ -1519,8 +1544,10 @@ void* TCPTransport::Run(void* arg)
          * addresses and ports we are listening on.  If the list changes, the
          * code that does the change Alert()s this thread and we wake up and
          * re-evaluate the list of SocketFds.
+         * Set reload to true to indicate that the set of events has been reloaded.
          */
         m_listenFdsLock.Lock(MUTEX_CONTEXT);
+        m_reload = true;
         vector<Event*> checkEvents, signaledEvents;
         checkEvents.push_back(&stopEvent);
         for (list<pair<qcc::String, SocketFd> >::const_iterator i = m_listenFds.begin(); i != m_listenFds.end(); ++i) {
@@ -1601,7 +1628,9 @@ void* TCPTransport::Run(void* arg)
                  */
                 m_endpointListLock.Lock(MUTEX_CONTEXT);
                 if ((m_authList.size() < maxAuth) && (m_authList.size() + m_endpointList.size() < maxConn)) {
-                    TCPEndpoint* conn = new TCPEndpoint(this, m_bus, true, "", newSock, remoteAddr, remotePort);
+                    static const bool truthiness = true;
+                    TCPTransport* ptr = this;
+                    TCPEndpoint conn(ptr, m_bus, truthiness, TCPTransport::TransportName, newSock, remoteAddr, remotePort);
                     conn->SetPassive();
                     Timespec tNow;
                     GetTimeNow(&tNow);
@@ -1615,13 +1644,11 @@ void* TCPTransport::Run(void* arg)
                      * here.  Since there are no threads running we can just
                      * pitch the connection.
                      */
-                    std::pair<std::set<TCPEndpoint*>::iterator, bool> ins = m_authList.insert(conn);
+                    std::pair<std::set<TCPEndpoint>::iterator, bool> ins = m_authList.insert(conn);
                     status = conn->Authenticate();
                     if (status != ER_OK) {
                         m_authList.erase(ins.first);
-                        delete conn;
                     }
-                    conn = NULL;
                     m_endpointListLock.Unlock(MUTEX_CONTEXT);
                 } else {
                     m_endpointListLock.Unlock(MUTEX_CONTEXT);
@@ -1655,23 +1682,6 @@ void* TCPTransport::Run(void* arg)
             }
         }
 
-        /*
-         * If we're not stopping, we always check for queued requests to start
-         * and stop listening on address and port combinations (listen specs).
-         * We need to change the state of the sockets in one place (here) to
-         * ensure that we don't ever end up with Events that contain references
-         * to closed Sockets; and this is the one place were we can be assured
-         * we don't have those Events live.
-         *
-         * When we loop back to the top of the server accept loop, we will
-         * re-evaluate the list of listenFds and create new Events based on the
-         * current state of the list (after we remove or add anything here).
-         *
-         * We also take this opportunity to run the state machine that deals
-         * with whether or not to enable TCP listeners and the name service
-         * UDP listeners.
-         */
-        RunListenMachine();
     }
 
     /*
@@ -1809,7 +1819,7 @@ void* TCPTransport::Run(void* arg)
  *     it from listening.  We do so if this is the last discovery instance and
  *     there are no other advertisements.
  *
- * There are four member variables that reflect the state of the transport
+ * There are five member variables that reflect the state of the transport
  * and name service with respect to this code:
  *
  *   m_isListening:  The list of listeners is reflected by currently listening
@@ -1819,116 +1829,101 @@ void* TCPTransport::Run(void* arg)
  *   m_isNsEnabled:  The name service is up and running and listening on its
  *     sockets for incoming requests.
  *
- *   m_isAdvertising: The list of advertisements is reflected by current
- *     advertisements in the name service.  if we are m_isAdvertising then
- *     m_isNsEnabled must be true.
+ *   m_isAdvertising: We are advertising at least one well-known name either actively or quietly .
+ *     If we are m_isAdvertising then m_isNsEnabled must be true.
  *
  *   m_isDiscovering: The list of discovery requests has been sent to the name
- *     service.  if we are m_isDiscovering then m_isNsEnabled must be true.
+ *     service.  If we are m_isDiscovering then m_isNsEnabled must be true.
  */
-void TCPTransport::RunListenMachine(void)
+void TCPTransport::RunListenMachine(ListenRequest& listenRequest)
 {
     QCC_DbgPrintf(("TCPTransport::RunListenMachine()"));
+    /*
+     * Do some consistency checks to make sure we're not confused about what
+     * is going on.
+     *
+     * First, if we are not listening, then we had better not think we're
+     * advertising(actively or quietly) or discovering.  If we are
+     * not listening, then the name service must not be enabled and sending
+     * or responding to external daemons.
+     */
+    if (m_isListening == false) {
+        assert(m_isAdvertising == false);
+        assert(m_isDiscovering == false);
+        assert(m_isNsEnabled == false);
+    }
 
-    while (m_listenRequests.empty() == false) {
-        QCC_DbgPrintf(("TCPTransport::RunListenMachine(): Do request."));
+    /*
+     * If we think the name service is enabled, it had better think it is
+     * enabled.  It must be enabled either because we are advertising
+     * (actively or quietly) or we are discovering.  If we are
+     * advertising(actively or quietly) or discovering, then there
+     * must be listeners waiting for connections as a result of those
+     * advertisements or discovery requests.  If there are listeners, then
+     * there must be a non-zero listenPort.
+     */
+    if (m_isNsEnabled) {
+        assert(m_isAdvertising || m_isDiscovering);
+        assert(m_isListening);
+        assert(m_listenPort);
+    }
 
-        /*
-         * Pull a request to do a listen request off of the queue of requests.
-         * These requests relate to starting and stopping discovery and
-         * advertisements; and also whether or not to listen for inbound
-         * connections.
-         */
-        m_listenRequestsLock.Lock(MUTEX_CONTEXT);
-        ListenRequest listenRequest = m_listenRequests.front();
-        m_listenRequests.pop();
-        m_listenRequestsLock.Unlock(MUTEX_CONTEXT);
+    /*
+     * If we think we are advertising, we'd better have an entry in
+     * the advertisements list to advertise, and there must be
+     * listeners waiting for inbound connections as a result of those
+     * advertisements.  If we are advertising the name service had
+     * better be enabled.
+     */
+    if (m_isAdvertising) {
+        assert(!m_advertising.empty());
+        assert(m_isListening);
+        assert(m_listenPort);
+        assert(m_isNsEnabled);
+    }
 
-        /*
-         * Do some consistency checks to make sure we're not confused about what
-         * is going on.
-         *
-         * First, if we are not listening, then we had better not think we're
-         * advertising or discovering.  If we are not listening, then the name
-         * service must not be enabled and sending or responding to external
-         * daemons.
-         */
-        if (m_isListening == false) {
-            assert(m_isAdvertising == false);
-            assert(m_isDiscovering == false);
-            assert(m_isNsEnabled == false);
-        }
+    /*
+     * If we are discovering, we'd better have an entry in the discovering
+     * list to make us discover, and there must be listeners waiting for
+     * inbound connections as a result of session operations driven by those
+     * discoveries.  If we are discovering the name service had better be
+     * enabled.
+     */
+    if (m_isDiscovering) {
+        assert(!m_discovering.empty());
+        assert(m_isListening);
+        assert(m_listenPort);
+        assert(m_isNsEnabled);
+    }
 
-        /*
-         * If we think the name service is enabled, it had better think it is
-         * enabled.  It must be enabled either because we are advertising or we
-         * are discovering.  If we are advertising or discovering, then there
-         * must be listeners waiting for connections as a result of those
-         * advertisements or discovery requests.  If there are listeners, then
-         * there must be a non-zero listenPort.
-         */
-        if (m_isNsEnabled) {
-            assert(m_isAdvertising || m_isDiscovering);
-            assert(m_isListening);
-            assert(m_listenPort);
-        }
+    /*
+     * Now that are sure we have a consistent view of the world, let's do
+     * what needs to be done.
+     */
+    switch (listenRequest.m_requestOp) {
+    case START_LISTEN_INSTANCE:
+        StartListenInstance(listenRequest);
+        break;
 
-        /*
-         * If we think we are advertising, we'd better have an entry in the
-         * advertisements list to make us advertise, and there must be listeners
-         * waiting for inbound connections as a result of those advertisements.
-         * If we are advertising the name service had better be enabled.
-         */
-        if (m_isAdvertising) {
-            assert(!m_advertising.empty());
-            assert(m_isListening);
-            assert(m_listenPort);
-            assert(m_isNsEnabled);
-        }
+    case STOP_LISTEN_INSTANCE:
+        StopListenInstance(listenRequest);
+        break;
 
-        /*
-         * If we are discovering, we'd better have an entry in the discovering
-         * list to make us discover, and there must be listeners waiting for
-         * inbound connections as a result of session operations driven by those
-         * discoveries.  If we are discovering the name service had better be
-         * enabled.
-         */
-        if (m_isDiscovering) {
-            assert(!m_discovering.empty());
-            assert(m_isListening);
-            assert(m_listenPort);
-            assert(m_isNsEnabled);
-        }
+    case ENABLE_ADVERTISEMENT_INSTANCE:
+        EnableAdvertisementInstance(listenRequest);
+        break;
 
-        /*
-         * Now that are sure we have a consistent view of the world, let's do
-         * what needs to be done.
-         */
-        switch (listenRequest.m_requestOp) {
-        case START_LISTEN_INSTANCE:
-            StartListenInstance(listenRequest);
-            break;
+    case DISABLE_ADVERTISEMENT_INSTANCE:
+        DisableAdvertisementInstance(listenRequest);
+        break;
 
-        case STOP_LISTEN_INSTANCE:
-            StopListenInstance(listenRequest);
-            break;
+    case ENABLE_DISCOVERY_INSTANCE:
+        EnableDiscoveryInstance(listenRequest);
+        break;
 
-        case ENABLE_ADVERTISEMENT_INSTANCE:
-            EnableAdvertisementInstance(listenRequest);
-            break;
-
-        case DISABLE_ADVERTISEMENT_INSTANCE:
-            DisableAdvertisementInstance(listenRequest);
-            break;
-
-        case ENABLE_DISCOVERY_INSTANCE:
-            EnableDiscoveryInstance(listenRequest);
-            break;
-
-        case DISABLE_DISCOVERY_INSTANCE:
-            DisableDiscoveryInstance(listenRequest);
-            break;
-        }
+    case DISABLE_DISCOVERY_INSTANCE:
+        DisableDiscoveryInstance(listenRequest);
+        break;
     }
 }
 
@@ -1950,8 +1945,28 @@ void TCPTransport::StartListenInstance(ListenRequest& listenRequest)
      * we can delay listening to passify the Android Compatibility Test Suite.
      * We do this unless we have any outstanding advertisements or discovery
      * operations in which case we start up the listens immediately.
+     *
+     * We have a bit of a chicken-and-egg problem when we want to start a quiet
+     * advertisement of the daemon router for embedded AllJoyn clients.  We
+     * don't want to start the quiet advertisement until we have a listener, but
+     * then we don't start listeners until we have advertisements in order to
+     * pass the Android Compatibility Test Suite.
+     *
+     * There is only one quiet advertisement that needs to be done
+     * automagically, and this is the daemon router advertisement we do based on
+     * configuration.  So, we take a peek at this configuration item and if it
+     * is set, we go ahead and execute the DoStartListen to crank up a listener.
+     * We actually start the quiet advertisement there in DoStartListen, after
+     * we have a valid listener to respond to remote requests.  Note that we are
+     * just driving the start listen, and there is no quiet advertisement yet so
+     * the corresponding <m_isAdvertising> must not yet be set.
      */
-    if (m_isAdvertising || m_isDiscovering) {
+    m_maxUntrustedClients = (DaemonConfig::Access())->Get("limit@max_untrusted_clients", ALLJOYN_MAX_UNTRUSTED_CLIENTS_DEFAULT);
+
+    routerName = DaemonConfig::Access()->Get("tcp/property@router_advertisement_prefix", ALLJOYN_DEFAULT_ROUTER_ADVERTISEMENT_PREFIX);
+
+    if (m_isAdvertising || m_isDiscovering || (!routerName.empty() && (m_numUntrustedClients < m_maxUntrustedClients))) {
+        routerName.append(m_bus.GetInternal().GetGlobalGUID().ToShortString());
         DoStartListen(listenRequest.m_requestParam);
     }
 }
@@ -1969,13 +1984,14 @@ void TCPTransport::StopListenInstance(ListenRequest& listenRequest)
 
     /*
      * If we have just removed the last listener, we have a problem if
-     * we have active advertisements.  This is because we will be
+     * we have advertisements.  This is because we will be
      * advertising soon to be non-existent endpoints.  The question is,
      * what do we want to do about it.  We could just ignore it since
      * since clients receiving advertisements may just try to connect to
      * a non-existent endpoint and fail.  It does seem better to log an
      * error and then cancel any outstanding advertisements since they
      * are soon to be meaningless.
+     *
      */
     if (empty && m_isAdvertising) {
         QCC_LogError(ER_FAIL, ("TCPTransport::StopListenInstance(): No listeners with outstanding advertisements."));
@@ -2006,11 +2022,10 @@ void TCPTransport::EnableAdvertisementInstance(ListenRequest& listenRequest)
     NewAdvertiseOp(ENABLE_ADVERTISEMENT, listenRequest.m_requestParam, isFirst);
 
     /*
-     * If it turned out that is the first advertisement on our list, we need to
-     * prepare before actually doing the advertisement.
+     * If it turned out that is the first advertisement on our list, we
+     * need to prepare before actually doing the advertisement.
      */
     if (isFirst) {
-
         /*
          * If we don't have any listeners up and running, we need to get them
          * up.  If this is a Windows box, the listeners will start running
@@ -2018,9 +2033,11 @@ void TCPTransport::EnableAdvertisementInstance(ListenRequest& listenRequest)
          */
         if (!m_isListening) {
             for (list<qcc::String>::iterator i = m_listening.begin(); i != m_listening.end(); ++i) {
-                DoStartListen(*i);
+                QStatus status = DoStartListen(*i);
+                if (ER_OK != status) {
+                    continue;
+                }
                 assert(m_listenPort);
-                m_isListening = true;
             }
         }
 
@@ -2032,13 +2049,15 @@ void TCPTransport::EnableAdvertisementInstance(ListenRequest& listenRequest)
          */
         if (m_isListening) {
             if (!m_isNsEnabled) {
-                IpNameService::Instance().Enable(TRANSPORT_TCP, m_listenPort, 0, 0, 0);
+                IpNameService::Instance().Enable(TRANSPORT_TCP, m_listenPort, 0, 0, 0, true, false, false, false);
                 m_isNsEnabled = true;
             }
-        } else {
-            QCC_LogError(ER_FAIL, ("TCPTransport::EnableAdvertisementInstance(): Advertise with no TCP listeners"));
-            return;
         }
+    }
+
+    if (!m_isListening) {
+        QCC_LogError(ER_FAIL, ("TCPTransport::EnableAdvertisementInstance(): Advertise with no TCP listeners"));
+        return;
     }
 
     /*
@@ -2049,7 +2068,7 @@ void TCPTransport::EnableAdvertisementInstance(ListenRequest& listenRequest)
     assert(m_isNsEnabled);
     assert(IpNameService::Instance().Started() && "TCPTransport::EnableAdvertisementInstance(): IpNameService not started");
 
-    QStatus status = IpNameService::Instance().AdvertiseName(TRANSPORT_TCP, listenRequest.m_requestParam);
+    QStatus status = IpNameService::Instance().AdvertiseName(TRANSPORT_TCP, listenRequest.m_requestParam, listenRequest.m_requestParamOpt);
     if (status != ER_OK) {
         QCC_LogError(status, ("TCPTransport::EnableAdvertisementInstance(): Failed to advertise \"%s\"", listenRequest.m_requestParam.c_str()));
     }
@@ -2090,7 +2109,7 @@ void TCPTransport::DisableAdvertisementInstance(ListenRequest& listenRequest)
          * name service.  We do this by telling it we don't want it to be
          * enabled on any of the possible ports.
          */
-        IpNameService::Instance().Enable(TRANSPORT_TCP, 0, 0, 0, 0);
+        IpNameService::Instance().Enable(TRANSPORT_TCP, m_listenPort, 0, 0, 0, false, false, false, false);
         m_isNsEnabled = false;
 
         /*
@@ -2138,9 +2157,11 @@ void TCPTransport::EnableDiscoveryInstance(ListenRequest& listenRequest)
          */
         if (!m_isListening) {
             for (list<qcc::String>::iterator i = m_listening.begin(); i != m_listening.end(); ++i) {
-                DoStartListen(*i);
+                QStatus status = DoStartListen(*i);
+                if (ER_OK != status) {
+                    continue;
+                }
                 assert(m_listenPort);
-                m_isListening = true;
             }
         }
 
@@ -2152,13 +2173,15 @@ void TCPTransport::EnableDiscoveryInstance(ListenRequest& listenRequest)
          */
         if (m_isListening) {
             if (!m_isNsEnabled) {
-                IpNameService::Instance().Enable(TRANSPORT_TCP, m_listenPort, 0, 0, 0);
+                IpNameService::Instance().Enable(TRANSPORT_TCP, m_listenPort, 0, 0, 0, true, false, false, false);
                 m_isNsEnabled = true;
             }
-        } else {
-            QCC_LogError(ER_FAIL, ("TCPTransport::EnableDiscoveryInstance(): Discover with no TCP listeners"));
-            return;
         }
+    }
+
+    if (!m_isListening) {
+        QCC_LogError(ER_FAIL, ("TCPTransport::EnableDiscoveryInstance(): Discover with no TCP listeners"));
+        return;
     }
 
     /*
@@ -2224,7 +2247,7 @@ void TCPTransport::DisableDiscoveryInstance(ListenRequest& listenRequest)
      */
     if (isEmpty && !m_isAdvertising) {
 
-        IpNameService::Instance().Enable(TRANSPORT_TCP, 0, 0, 0, 0);
+        IpNameService::Instance().Enable(TRANSPORT_TCP, m_listenPort, 0, 0, 0, false, false, false, false);
         m_isNsEnabled = false;
 
         /*
@@ -2531,7 +2554,7 @@ QStatus TCPTransport::NormalizeTransportSpec(const char* inSpec, qcc::String& ou
     return ER_OK;
 }
 
-QStatus TCPTransport::Connect(const char* connectSpec, const SessionOpts& opts, BusEndpoint** newep)
+QStatus TCPTransport::Connect(const char* connectSpec, const SessionOpts& opts, BusEndpoint& newEp)
 {
     QCC_DbgHLPrintf(("TCPTransport::Connect(): %s", connectSpec));
 
@@ -2740,28 +2763,29 @@ QStatus TCPTransport::Connect(const char* connectSpec, const SessionOpts& opts, 
         QCC_LogError(status, ("TCPTransport::Connect(): qcc::Socket() failed"));
     }
 
-    TCPEndpoint* conn = NULL;
     if (status == ER_OK) {
+        static const bool falsiness = false;
+        TCPTransport* ptr = this;
+        TCPEndpoint tcpEp = TCPEndpoint(ptr, m_bus, falsiness, normSpec, sockFd, ipAddr, port);
         /*
          * The underlying transport mechanism is started, but we need to create
          * a TCPEndpoint object that will orchestrate the movement of data
          * across the transport.
          */
-        conn = new TCPEndpoint(this, m_bus, false, normSpec, sockFd, ipAddr, port);
 
         /*
          * On the active side of a connection, we don't need an authentication
          * thread to run since we have the caller thread to fill that role.
          */
-        conn->SetActive();
-        conn->SetAuthenticating();
+        tcpEp->SetActive();
+        tcpEp->SetAuthenticating();
 
         /*
          * Initialize the "features" for this endpoint
          */
-        conn->GetFeatures().isBusToBus = true;
-        conn->GetFeatures().allowRemote = m_bus.GetInternal().AllowRemoteMessages();
-        conn->GetFeatures().handlePassing = false;
+        tcpEp->GetFeatures().isBusToBus = true;
+        tcpEp->GetFeatures().allowRemote = m_bus.GetInternal().AllowRemoteMessages();
+        tcpEp->GetFeatures().handlePassing = false;
 
         qcc::String authName;
         qcc::String redirection;
@@ -2797,16 +2821,20 @@ QStatus TCPTransport::Connect(const char* connectSpec, const SessionOpts& opts, 
          * we keep we keep the states consistent since the endpoint will eventually
          * to there.
          */
-        status = conn->Establish("ANONYMOUS", authName, redirection);
+        DaemonRouter& router = reinterpret_cast<DaemonRouter&>(m_bus.GetInternal().GetRouter());
+        AuthListener* authListener = router.GetBusController()->GetAuthListener();
+
+        status = tcpEp->Establish("ANONYMOUS", authName, redirection, authListener);
         if (status == ER_OK) {
-            conn->SetListener(this);
-            status = conn->Start();
+            tcpEp->SetListener(this);
+            tcpEp->SetEpStarting();
+            status = tcpEp->Start();
             if (status == ER_OK) {
-                conn->SetEpStarted();
-                conn->SetAuthDone();
+                tcpEp->SetEpStarted();
+                tcpEp->SetAuthDone();
             } else {
-                conn->SetEpFailed();
-                conn->SetAuthDone();
+                tcpEp->SetEpFailed();
+                tcpEp->SetAuthDone();
             }
         }
 
@@ -2816,8 +2844,9 @@ QStatus TCPTransport::Connect(const char* connectSpec, const SessionOpts& opts, 
          */
         if (status == ER_OK) {
             m_endpointListLock.Lock(MUTEX_CONTEXT);
-            m_endpointList.insert(conn);
+            m_endpointList.insert(tcpEp);
             m_endpointListLock.Unlock(MUTEX_CONTEXT);
+            newEp = BusEndpoint::cast(tcpEp);
         } else {
             QCC_LogError(status, ("TCPTransport::Connect(): Starting the TCPEndpoint failed"));
 
@@ -2825,8 +2854,6 @@ QStatus TCPTransport::Connect(const char* connectSpec, const SessionOpts& opts, 
              * Although the destructor of a remote endpoint includes a Stop and Join
              * call, there are no running threads since Start() failed.
              */
-            delete conn;
-            conn = NULL;
         }
 
         /*
@@ -2843,30 +2870,29 @@ QStatus TCPTransport::Connect(const char* connectSpec, const SessionOpts& opts, 
         assert(i != m_activeEndpointsThreadList.end() && "TCPTransport::Connect(): Thread* not on m_activeEndpointsThreadList");
         m_activeEndpointsThreadList.erase(i);
         m_endpointListLock.Unlock(MUTEX_CONTEXT);
-    }
-
-    /*
-     * If we got an error, we need to cleanup the socket and zero out the
-     * returned endpoint.  If we got this connection and its endpoint up without
-     * a problem, we return a pointer to the new endpoint.  We aren't going to
-     * clean it up since it is an active connection, so we can safely pass the
-     * endoint back up to higher layers.
-     */
-    if (status != ER_OK) {
+    } else {
+        /*
+         * If we got an error, and have not created an endpoint, we need to cleanup
+         * the socket. If an endpoint was created, the endpoint will be responsible
+         * for the cleanup.
+         */
         if (isConnected) {
             qcc::Shutdown(sockFd);
         }
         if (sockFd >= 0) {
             qcc::Close(sockFd);
         }
-        if (newep) {
-            *newep = NULL;
-        }
-    } else {
-        if (newep) {
-            assert(conn && "TCPTransport::Connect(): If the conn is up, the conn pointer should be non-NULL");
-            *newep = conn;
-        }
+
+    }
+
+    if (status != ER_OK) {
+        /* If we got this connection and its endpoint up without
+         * a problem, we return a pointer to the new endpoint.  We aren't going to
+         * clean it up since it is an active connection, so we can safely pass the
+         * endoint back up to higher layers.
+         * Invalidate the endpoint in case of error.
+         */
+        newEp->Invalidate();
     }
 
     return status;
@@ -2930,9 +2956,9 @@ QStatus TCPTransport::Disconnect(const char* connectSpec)
      */
     status = ER_BUS_BAD_TRANSPORT_ARGS;
     m_endpointListLock.Lock(MUTEX_CONTEXT);
-    for (set<TCPEndpoint*>::iterator i = m_endpointList.begin(); i != m_endpointList.end(); ++i) {
-        if ((*i)->GetPort() == port && (*i)->GetIPAddress() == ipAddr) {
-            TCPEndpoint* ep = *i;
+    for (set<TCPEndpoint>::iterator i = m_endpointList.begin(); i != m_endpointList.end(); ++i) {
+        TCPEndpoint ep = *i;
+        if (ep->GetPort() == port && ep->GetIPAddress() == ipAddr) {
             ep->SetSuddenDisconnect(false);
             m_endpointListLock.Unlock(MUTEX_CONTEXT);
 
@@ -3047,17 +3073,13 @@ void TCPTransport::QueueStartListen(qcc::String& normSpec)
     listenRequest.m_requestParam = normSpec;
 
     m_listenRequestsLock.Lock(MUTEX_CONTEXT);
-    m_listenRequests.push(listenRequest);
+    /* Process the request */
+    RunListenMachine(listenRequest);
     m_listenRequestsLock.Unlock(MUTEX_CONTEXT);
 
-    /*
-     * Wake the server accept loop thread up so it will process the request we
-     * just queued.
-     */
-    Alert();
 }
 
-void TCPTransport::DoStartListen(qcc::String& normSpec)
+QStatus TCPTransport::DoStartListen(qcc::String& normSpec)
 {
     QCC_DbgPrintf(("TCPTransport::DoStartListen()"));
 
@@ -3145,6 +3167,7 @@ void TCPTransport::DoStartListen(qcc::String& normSpec)
             QCC_LogError(status, ("TCPTransport::DoStartListen(): OpenInterface() failed for %s", currentInterface.c_str()));
         }
     }
+
     /*
      * We have the name service work out of the way, so we can now create the
      * TCP listener sockets and set SO_REUSEADDR/SO_REUSEPORT so we don't have
@@ -3155,7 +3178,7 @@ void TCPTransport::DoStartListen(qcc::String& normSpec)
     if (status != ER_OK) {
         m_listenFdsLock.Unlock(MUTEX_CONTEXT);
         QCC_LogError(status, ("TCPTransport::DoStartListen(): Socket() failed"));
-        return;
+        return status;
     }
     /*
      * Set the SO_REUSEADDR socket option so we don't have to wait for four
@@ -3166,7 +3189,7 @@ void TCPTransport::DoStartListen(qcc::String& normSpec)
         m_listenFdsLock.Unlock(MUTEX_CONTEXT);
         QCC_LogError(status, ("TCPTransport::DoStartListen(): SetReuseAddress() failed"));
         qcc::Close(listenFd);
-        return;
+        return status;
     }
     /*
      * We call accept in a loop so we need the listenFd to non-blocking
@@ -3176,7 +3199,7 @@ void TCPTransport::DoStartListen(qcc::String& normSpec)
         m_listenFdsLock.Unlock(MUTEX_CONTEXT);
         QCC_LogError(status, ("TCPTransport::DoStartListen(): SetBlocking() failed"));
         qcc::Close(listenFd);
-        return;
+        return status;
     }
     /*
      * Bind the socket to the listen address and start listening for incoming
@@ -3231,7 +3254,35 @@ void TCPTransport::DoStartListen(qcc::String& normSpec)
      * service if listeners come and go.
      */
     m_listenPort = listenPort;
-    IpNameService::Instance().Enable(TRANSPORT_TCP, listenPort, 0, 0, 0);
+    IpNameService::Instance().Enable(TRANSPORT_TCP, listenPort, 0, 0, 0, true, false, false, false);
+    m_isNsEnabled = true;
+
+    /*
+     * There is a special case in which we respond to embedded AllJoyn bus
+     * attachements actively looking for daemons to connect to.  We don't want
+     * do blindly do this all the time so we can pass the Android Compatibility
+     * Test, so we crank up an advertisement when we do the start listen (which
+     * is why we bother to do all of the serialization of DoStartListen work
+     * anyway).  We make this a configurable advertisement so users of bundled
+     * daemons can change the advertisement and know they are connecting to
+     * "their" daemons if desired.
+     *
+     * We pull the advertisement prefix out of the configuration and if it is
+     * there, we append the short GUID of the daemon to make it unique and then
+     * advertise it quietly via the IP name service.  The quietly option means
+     * that we do not send gratuitous is-at (advertisements) of the name, but we
+     * do respond to who-has requests on the name.
+     */
+    if (!routerName.empty() && (m_numUntrustedClients < m_maxUntrustedClients)) {
+        bool isFirst;
+        NewAdvertiseOp(ENABLE_ADVERTISEMENT, routerName, isFirst);
+        QStatus status = IpNameService::Instance().AdvertiseName(TRANSPORT_TCP, routerName, true);
+        if (status != ER_OK) {
+            QCC_LogError(status, ("TCPTransport::DoStartListen(): Failed to AdvertiseNameQuietly \"%s\"", routerName.c_str()));
+        }
+        m_isAdvertising = true;
+    }
+    m_isListening = true;
     m_listenFdsLock.Unlock(MUTEX_CONTEXT);
 
     /*
@@ -3241,6 +3292,48 @@ void TCPTransport::DoStartListen(qcc::String& normSpec)
     if (status == ER_OK) {
         Alert();
     }
+
+    return status;
+}
+
+void TCPTransport::UntrustedClientExit() {
+
+    /* An untrusted client has exited, update the counts and re-enable the advertisement if necessary. */
+    m_listenRequestsLock.Lock();
+    m_numUntrustedClients--;
+    QCC_DbgPrintf((" TCPTransport::UntrustedClientExit() m_numUntrustedClients=%d m_maxUntrustedClients=%d", m_numUntrustedClients, m_maxUntrustedClients));
+    if (!routerName.empty() && (m_numUntrustedClients == (m_maxUntrustedClients - 1))) {
+        EnableAdvertisement(routerName, true);
+    }
+    m_listenRequestsLock.Unlock();
+
+
+}
+
+QStatus TCPTransport::UntrustedClientStart() {
+
+    /* An untrusted client Establish has finished, so update the counts and disable the advertisement if necessary */
+    QStatus status = ER_OK;
+    m_listenRequestsLock.Lock();
+    m_numUntrustedClients++;
+    QCC_DbgPrintf((" TCPTransport::UntrustedClientStart() m_numUntrustedClients=%d m_maxUntrustedClients=%d", m_numUntrustedClients, m_maxUntrustedClients));
+
+    if (m_numUntrustedClients > m_maxUntrustedClients) {
+        /* This could happen in the following situation:
+         * The max untrusted clients is set to 1. Two untrusted clients try to
+         * connect to this daemon at the same time. When the 2nd one
+         * finishes the EndpointAuth::Establish, it will call into this method
+         * and hit this case and will be rejected.
+         */
+        status = ER_BUS_NOT_ALLOWED;
+        m_numUntrustedClients--;
+    }
+    if (m_numUntrustedClients >= m_maxUntrustedClients) {
+        /* Since the second param is currently unused, set it to false */
+        DisableAdvertisement(routerName, false);
+    }
+    m_listenRequestsLock.Unlock();
+    return status;
 }
 
 QStatus TCPTransport::StopListen(const char* listenSpec)
@@ -3326,14 +3419,10 @@ void TCPTransport::QueueStopListen(qcc::String& normSpec)
     listenRequest.m_requestParam = normSpec;
 
     m_listenRequestsLock.Lock(MUTEX_CONTEXT);
-    m_listenRequests.push(listenRequest);
+    /* Process the request */
+    RunListenMachine(listenRequest);
     m_listenRequestsLock.Unlock(MUTEX_CONTEXT);
 
-    /*
-     * Wake the server accept loop thread up so it will process the request we
-     * just queued.
-     */
-    Alert();
 }
 
 void TCPTransport::DoStopListen(qcc::String& normSpec)
@@ -3364,8 +3453,18 @@ void TCPTransport::DoStopListen(qcc::String& normSpec)
             break;
         }
     }
+    /* Set m_reload to false, unlock the mutex, alert the main Run thread that
+     * there is a change and wait for the Run thread to finish any connections
+     * it may be accepting and then reload the set of events.
+     */
+    m_reload = false;
     m_listenFdsLock.Unlock(MUTEX_CONTEXT);
 
+    Alert();
+
+    while (!m_reload) {
+        qcc::Sleep(2);
+    }
     /*
      * If we took a socketFD off of the list of active FDs, we need to tear it
      * down and alert the server accept loop that the list of FDs on which it
@@ -3480,14 +3579,11 @@ void TCPTransport::QueueEnableDiscovery(const char* namePrefix)
     listenRequest.m_requestParam = namePrefix;
 
     m_listenRequestsLock.Lock(MUTEX_CONTEXT);
-    m_listenRequests.push(listenRequest);
+    /* Process the request */
+    RunListenMachine(listenRequest);
     m_listenRequestsLock.Unlock(MUTEX_CONTEXT);
 
-    /*
-     * Wake the server accept loop thread up so it will process the request we
-     * just queued.
-     */
-    Alert();
+
 }
 
 void TCPTransport::DisableDiscovery(const char* namePrefix)
@@ -3524,17 +3620,13 @@ void TCPTransport::QueueDisableDiscovery(const char* namePrefix)
     listenRequest.m_requestParam = namePrefix;
 
     m_listenRequestsLock.Lock(MUTEX_CONTEXT);
-    m_listenRequests.push(listenRequest);
+    /* Process the request */
+    RunListenMachine(listenRequest);
     m_listenRequestsLock.Unlock(MUTEX_CONTEXT);
 
-    /*
-     * Wake the server accept loop thread up so it will process the request we
-     * just queued.
-     */
-    Alert();
 }
 
-QStatus TCPTransport::EnableAdvertisement(const qcc::String& advertiseName)
+QStatus TCPTransport::EnableAdvertisement(const qcc::String& advertiseName, bool quietly)
 {
     QCC_DbgPrintf(("TCPTransport::EnableAdvertisement()"));
 
@@ -3556,27 +3648,24 @@ QStatus TCPTransport::EnableAdvertisement(const qcc::String& advertiseName)
         return ER_BUS_TRANSPORT_NOT_STARTED;
     }
 
-    QueueEnableAdvertisement(advertiseName);
+    QueueEnableAdvertisement(advertiseName, quietly);
     return ER_OK;
 }
 
-void TCPTransport::QueueEnableAdvertisement(const qcc::String& advertiseName)
+
+void TCPTransport::QueueEnableAdvertisement(const qcc::String& advertiseName, bool quietly)
 {
     QCC_DbgPrintf(("TCPTransport::QueueEnableAdvertisement()"));
 
     ListenRequest listenRequest;
     listenRequest.m_requestOp = ENABLE_ADVERTISEMENT_INSTANCE;
     listenRequest.m_requestParam = advertiseName;
+    listenRequest.m_requestParamOpt = quietly;
 
     m_listenRequestsLock.Lock(MUTEX_CONTEXT);
-    m_listenRequests.push(listenRequest);
+    /* Process the request */
+    RunListenMachine(listenRequest);
     m_listenRequestsLock.Unlock(MUTEX_CONTEXT);
-
-    /*
-     * Wake the server accept loop thread up so it will process the request we
-     * just queued.
-     */
-    Alert();
 }
 
 void TCPTransport::DisableAdvertisement(const qcc::String& advertiseName, bool nameListEmpty)
@@ -3613,14 +3702,10 @@ void TCPTransport::QueueDisableAdvertisement(const qcc::String& advertiseName)
     listenRequest.m_requestParam = advertiseName;
 
     m_listenRequestsLock.Lock(MUTEX_CONTEXT);
-    m_listenRequests.push(listenRequest);
+    /* Process the request */
+    RunListenMachine(listenRequest);
     m_listenRequestsLock.Unlock(MUTEX_CONTEXT);
 
-    /*
-     * Wake the server accept loop thread up so it will process the request we
-     * just queued.
-     */
-    Alert();
 }
 
 void TCPTransport::FoundCallback::Found(const qcc::String& busAddr, const qcc::String& guid,

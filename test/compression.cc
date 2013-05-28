@@ -32,7 +32,7 @@
 #include <alljoyn/Message.h>
 #include <alljoyn/version.h>
 
-#include <Status.h>
+#include <alljoyn/Status.h>
 
 /* Private files included for unit testing */
 #include <RemoteEndpoint.h>
@@ -68,6 +68,10 @@ class MyMessage : public _Message {
     {
         return SignalMsg("", destination, sessionId, objPath, interface, signalName, NULL, 0, ALLJOYN_FLAG_COMPRESSED, ttl);
     }
+    QStatus Read(RemoteEndpoint& ep, const qcc::String& endpointName, bool pedantic = true)
+    {
+        return _Message::Read(ep, pedantic);
+    }
 
     QStatus Unmarshal(RemoteEndpoint& ep, const qcc::String& endpointName, bool pedantic = true)
     {
@@ -89,8 +93,9 @@ int main(int argc, char** argv)
     uint32_t tok2;
     BusAttachment bus("compression");
     MyMessage msg(bus);
-    Pipe stream;
-    RemoteEndpoint ep(bus, false, "", &stream, "dummy", false);
+    Pipe* stream = new Pipe();
+    static const bool falsiness = false;
+    RemoteEndpoint ep(bus, falsiness, String::Empty, stream);
 
     printf("AllJoyn Library version: %s\n", ajn::GetVersion());
     printf("AllJoyn Library build info: %s\n", ajn::GetBuildInfo());
@@ -112,6 +117,7 @@ int main(int argc, char** argv)
     /* Expect same message to have same token */
     if (tok1 != tok2) {
         printf("\nFAILED 1\n");
+        delete stream;
         return -1;
     }
 
@@ -124,6 +130,7 @@ int main(int argc, char** argv)
     /* Expect different messages to have different token */
     if (tok1 == tok2) {
         printf("\nFAILED 2\n");
+        delete stream;
         return -1;
     }
 
@@ -136,6 +143,7 @@ int main(int argc, char** argv)
     status = msg.Signal(":1.99", "/foo/bar/gorn", "foo.bar", "test", 1000);
     if (status != ER_OK) {
         printf("Error %s\n", QCC_StatusText(status));
+        delete stream;
         return -1;
     }
     tok2 = msg.GetCompressionToken();
@@ -143,6 +151,7 @@ int main(int argc, char** argv)
     /* Expect messages with and without TTL to have different token */
     if (tok1 == tok2) {
         printf("\nFAILED 3\n");
+        delete stream;
         return -1;
     }
 
@@ -150,12 +159,14 @@ int main(int argc, char** argv)
     status = msg.Signal(":1.99", "/foo/bar/gorn", "foo.bar", "test", 9999);
     if (status != ER_OK) {
         printf("Error %s\n", QCC_StatusText(status));
+        delete stream;
         return -1;
     }
     tok1 = msg.GetCompressionToken();
 
     if (tok1 == tok2) {
         printf("\nFAILED 4\n");
+        delete stream;
         return -1;
     }
 
@@ -163,6 +174,7 @@ int main(int argc, char** argv)
     status = msg.Signal(":1.1234", "/foo/bar/again", "boo.far", "test", 1700);
     if (status != ER_OK) {
         printf("Error %s\n", QCC_StatusText(status));
+        delete stream;
         return -1;
     }
     tok1 = msg.GetCompressionToken();
@@ -172,12 +184,14 @@ int main(int argc, char** argv)
     status = msg.Signal(":1.1234", "/foo/bar/again", "boo.far", "test", 1700);
     if (status != ER_OK) {
         printf("Error %s\n", QCC_StatusText(status));
+        delete stream;
         return -1;
     }
     tok2 = msg.GetCompressionToken();
 
     if (tok1 != tok2) {
         printf("\nFAILED 5\n");
+        delete stream;
         return -1;
     }
 
@@ -190,6 +204,7 @@ int main(int argc, char** argv)
     status = msg.Signal(":1.99", "/foo/bar/gorn", "foo.bar", "test", 0, 5678);
     if (status != ER_OK) {
         printf("Error %s\n", QCC_StatusText(status));
+        delete stream;
         return -1;
     }
     tok2 = msg.GetCompressionToken();
@@ -197,6 +212,7 @@ int main(int argc, char** argv)
     /* Expect messages with different session id's to have different token */
     if (tok1 == tok2) {
         printf("\nFAILED 3\n");
+        delete stream;
         return -1;
     }
 
@@ -207,11 +223,13 @@ int main(int argc, char** argv)
         status = msg.Signal(":1.1234", "/fun/games", "boo.far", sig.c_str(), 1900, sess);
         if (status != ER_OK) {
             printf("Error %s\n", QCC_StatusText(status));
+            delete stream;
             return -1;
         }
         status = msg.Deliver(ep);
         if (status != ER_OK) {
             printf("Error %s\n", QCC_StatusText(status));
+            delete stream;
             return -1;
         }
     }
@@ -220,22 +238,32 @@ int main(int argc, char** argv)
         SessionId sess = 1000 + i % 3;
         qcc::String sig = "test" + qcc::U32ToString(i);
         MyMessage msg2(bus);
+        status = msg2.Read(ep, ":88.88");
+        if (status != ER_OK) {
+            printf("Error %s\n", QCC_StatusText(status));
+            delete stream;
+            return -1;
+        }
+
         status = msg2.Unmarshal(ep, ":88.88");
         if (status != ER_OK) {
             printf("Error %s\n", QCC_StatusText(status));
+            delete stream;
             return -1;
         }
         if (msg2.GetSessionId() != sess) {
             printf("\nFAILED 6.%d\n", i);
+            delete stream;
             return -1;
         }
         if (sig != msg2.GetMemberName()) {
             printf("\nFAILED 6.%d\n", i);
+            delete stream;
             return -1;
         }
     }
 
     printf("PASSED\n");
-
+    delete stream;
     return 0;
 }

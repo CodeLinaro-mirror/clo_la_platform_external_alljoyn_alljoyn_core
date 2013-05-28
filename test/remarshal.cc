@@ -33,7 +33,7 @@
 #include <alljoyn/Message.h>
 #include <alljoyn/version.h>
 
-#include <Status.h>
+#include <alljoyn/Status.h>
 
 /* Private files included for unit testing */
 #include <PeerState.h>
@@ -79,6 +79,11 @@ class MyMessage : public _Message {
 
     QStatus UnmarshalBody() { return UnmarshalArgs("*"); }
 
+    QStatus Read(RemoteEndpoint& ep, bool pedantic = true)
+    {
+        return _Message::Read(ep, pedantic);
+    }
+
     QStatus Unmarshal(RemoteEndpoint& ep, bool pedantic = true)
     {
         return _Message::Unmarshal(ep, pedantic);
@@ -108,7 +113,9 @@ static QStatus TestRemarshal(const MsgArg* argList, size_t numArgs, const char* 
 {
     QStatus status;
     Pipe stream;
-    RemoteEndpoint ep(*gBus, false, "", &stream, "dummy");
+    Pipe* pStream = &stream;
+    static const bool falsiness = false;
+    RemoteEndpoint ep(*gBus, falsiness, String::Empty, pStream);
     MyMessage msg;
 
     if (numArgs == 0) {
@@ -130,7 +137,11 @@ static QStatus TestRemarshal(const MsgArg* argList, size_t numArgs, const char* 
     if (status != ER_OK) {
         return status;
     }
-
+    status = msg.Read(ep);
+    if (status != ER_OK) {
+        printf("Message::Read status:%s\n", QCC_StatusText(status));
+        return status;
+    }
     status = msg.Unmarshal(ep);
     if (status != ER_OK) {
         printf("Message::Unmarshal status:%s\n", QCC_StatusText(status));

@@ -199,8 +199,10 @@ class _MessageReceiver : protected ajn::MessageReceiver {
     BusAttachment ^ Bus;
 };
 
+/// <summary>MessageReceiver is for notification of a method call or signal call. Users have to provide a handler for the method/signal call </summary>
 public ref class MessageReceiver sealed {
   public:
+    /// <summary>Constructor </summary>
     MessageReceiver(BusAttachment ^ bus)
     {
         ::QStatus status = ER_OK;
@@ -210,12 +212,7 @@ public ref class MessageReceiver sealed {
                 status = ER_BAD_ARG_1;
                 break;
             }
-            _MessageReceiver* mr = new _MessageReceiver(bus);
-            if (NULL == mr) {
-                status = ER_OUT_OF_MEMORY;
-                break;
-            }
-            _mReceiver = new qcc::ManagedObj<_MessageReceiver>(mr);
+            _mReceiver = new qcc::ManagedObj<_MessageReceiver>(bus);
             if (NULL == _mReceiver) {
                 status = ER_OUT_OF_MEMORY;
                 break;

@@ -39,7 +39,7 @@
 #include <alljoyn/MsgArg.h>
 #include <alljoyn/version.h>
 
-#include <Status.h>
+#include <alljoyn/Status.h>
 
 #define SUCCESS 1
 
@@ -73,4 +73,5 @@ class ServiceTestObject : public BusObject {
     qcc::String prop_ro_str;
     int32_t prop_int_val;
     int output1;
+    BusAttachment& myBus;
 };

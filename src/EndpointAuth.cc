@@ -52,6 +52,7 @@ namespace ajn {
 static const uint32_t HELLO_RESPONSE_TIMEOUT = 5000;
 
 static const char* RedirectError = "org.alljoyn.error.redirect";
+static const char* UntrustedError = "org.alljoyn.error.untrusted";
 
 
 QStatus EndpointAuth::Hello(qcc::String& redirection)
@@ -60,7 +61,7 @@ QStatus EndpointAuth::Hello(qcc::String& redirection)
     Message hello(bus);
     Message response(bus);
 
-    status = hello->HelloMessage(endpoint.features.isBusToBus, endpoint.features.allowRemote);
+    status = hello->HelloMessage(endpoint->GetFeatures().isBusToBus, endpoint->GetFeatures().allowRemote);
     if (status != ER_OK) {
         return status;
     }
@@ -68,6 +69,11 @@ QStatus EndpointAuth::Hello(qcc::String& redirection)
      * Send the hello message and wait for a response
      */
     status = hello->Deliver(endpoint);
+    if (status != ER_OK) {
+        return status;
+    }
+
+    status = response->Read(endpoint, false, true, HELLO_RESPONSE_TIMEOUT);
     if (status != ER_OK) {
         return status;
     }
@@ -102,12 +108,12 @@ QStatus EndpointAuth::Hello(qcc::String& redirection)
      * Remote name for the endpoint is the sender of the reply.
      */
     remoteName = response->GetSender();
-    QCC_DbgHLPrintf(("EP remote %sname %s", endpoint.features.isBusToBus ? "(bus-to-bus) " : "", remoteName.c_str()));
+    QCC_DbgHLPrintf(("EP remote %sname %s", endpoint->GetFeatures().isBusToBus ? "(bus-to-bus) " : "", remoteName.c_str()));
 
     /*
      * bus-to-bus establishment uses an extended "hello" method.
      */
-    if (endpoint.features.isBusToBus) {
+    if (endpoint->GetFeatures().isBusToBus) {
         status = response->UnmarshalArgs("ssu");
         if (ER_OK == status) {
             uniqueName = response->GetArg(0)->v_string.str;
@@ -143,18 +149,24 @@ QStatus EndpointAuth::Hello(qcc::String& redirection)
 static const uint32_t REDIRECT_TIMEOUT = 30 * 1000;
 
 
-QStatus EndpointAuth::WaitHello()
+QStatus EndpointAuth::WaitHello(qcc::String& authUsed)
 {
     qcc::String redirection;
     QStatus status;
     Message hello(bus);
 
+    status = hello->Read(endpoint, false);
+
+    if (status != ER_OK) {
+        return status;
+    }
     status = hello->Unmarshal(endpoint, false);
     if (ER_OK == status) {
         if (hello->GetType() != MESSAGE_METHOD_CALL) {
             QCC_DbgPrintf(("First message must be Hello/BusHello method call"));
             return ER_BUS_ESTABLISH_FAILED;
         }
+
         if (strcmp(hello->GetInterface(), org::freedesktop::DBus::InterfaceName) == 0) {
             if (hello->GetCallSerial() == 0) {
                 QCC_DbgPrintf(("Hello expected non-zero serial"));
@@ -172,8 +184,23 @@ QStatus EndpointAuth::WaitHello()
                 QCC_DbgPrintf(("Hello expected member \"Hello\""));
                 return ER_BUS_ESTABLISH_FAILED;
             }
-            endpoint.features.isBusToBus = false;
-            endpoint.features.allowRemote = (0 != (hello->GetFlags() & ALLJOYN_FLAG_ALLOW_REMOTE_MSG));
+            endpoint->GetFeatures().isBusToBus = false;
+
+            bool trusted = (authUsed != "ANONYMOUS");
+
+            if (isAccepting && !trusted) {
+                /* If this is an incoming connection that is not bus-to-bus and is untrusted,
+                 * We need to make sure that the transport is accepting untrusted clients.
+                 */
+                status = endpoint->UntrustedClientStart();
+                if (status != ER_OK) {
+                    QCC_DbgPrintf(("Untrusted client is being rejected"));
+                    hello->ErrorMsg(hello, UntrustedError, "");
+                    hello->Deliver(endpoint);
+                    return status;
+                }
+            }
+            endpoint->GetFeatures().allowRemote = (0 != (hello->GetFlags() & ALLJOYN_FLAG_ALLOW_REMOTE_MSG));
             /*
              * Remote name for the endpoint is the unique name we are allocating.
              */
@@ -210,8 +237,8 @@ QStatus EndpointAuth::WaitHello()
                 QCC_DbgPrintf(("BusHello expected 2 args with signature \"su\""));
                 return ER_BUS_ESTABLISH_FAILED;
             }
-            endpoint.features.isBusToBus = true;
-            endpoint.features.allowRemote = true;
+            endpoint->GetFeatures().isBusToBus = true;
+            endpoint->GetFeatures().allowRemote = true;
 
             /*
              * Remote name for the endpoint is the sender of the hello.
@@ -222,10 +249,10 @@ QStatus EndpointAuth::WaitHello()
                            org::alljoyn::Bus::InterfaceName));
             return ER_BUS_ESTABLISH_FAILED;
         }
-        redirection = endpoint.RedirectionAddress();
+        redirection = endpoint->RedirectionAddress();
         if (redirection.empty()) {
-            QCC_DbgHLPrintf(("Endpoint remote %sname %s", endpoint.features.isBusToBus ? "(bus-to-bus) " : "", remoteName.c_str()));
-            status = hello->HelloReply(endpoint.features.isBusToBus, uniqueName);
+            QCC_DbgHLPrintf(("Endpoint remote %sname %s", endpoint->GetFeatures().isBusToBus ? "(bus-to-bus) " : "", remoteName.c_str()));
+            status = hello->HelloReply(endpoint->GetFeatures().isBusToBus, uniqueName);
         } else {
             QCC_DbgHLPrintf(("Endpoint redirecting name %s to %d", remoteName.c_str(), redirection.c_str()));
             status = hello->ErrorMsg(hello, RedirectError, redirection.c_str());
@@ -247,7 +274,7 @@ QStatus EndpointAuth::WaitHello()
          */
         uint8_t buf[1];
         size_t sz;
-        Source& source = endpoint.GetSource();
+        Source& source = endpoint->GetSource();
         status = source.PullBytes(buf, sizeof(buf), sz, REDIRECT_TIMEOUT);
         if (status == ER_OK || status == ER_TIMEOUT) {
             status = ER_BUS_ESTABLISH_FAILED;
@@ -265,6 +292,7 @@ static const char AgreeUnixFd[] = "AGREE_UNIX_FD";
 static const char NegotiateVersion[] = "EXTENSION_NEGOTIATE_VERSION";
 static const char AgreeVersion[] = "EXTENSION_AGREE_VERSION";
 
+static const char InformProtocolVersion[] = "INFORM_PROTO_VERSION";
 
 qcc::String EndpointAuth::SASLCallout(SASLEngine& sasl, const qcc::String& extCmd)
 {
@@ -272,27 +300,33 @@ qcc::String EndpointAuth::SASLCallout(SASLEngine& sasl, const qcc::String& extCm
 
     if (sasl.GetRole() == AuthMechanism::RESPONDER) {
         // step 1: client receives empty command and replies with "NEGOTIATE_UNIX_FD [<pid>]"
-        if (extCmd.empty() && endpoint.features.handlePassing) {
+        if (extCmd.empty() && endpoint->GetFeatures().handlePassing) {
             rsp = NegotiateUnixFd;
 #ifdef QCC_OS_GROUP_WINDOWS
             rsp += " " + qcc::U32ToString(qcc::GetPid());
 #endif
-            endpoint.features.handlePassing = false;
+            endpoint->GetFeatures().handlePassing = false;
         } else if (extCmd.find(AgreeUnixFd) == 0) {
             // step 3: client receives "AGREE_UNIX_FD [<pid>]" and sets options
-            endpoint.features.handlePassing = true;
-            endpoint.processId = qcc::StringToU32(extCmd.substr(sizeof(AgreeUnixFd) - 1), 0, -1);
+            endpoint->GetFeatures().handlePassing = true;
+            endpoint->GetFeatures().processId = (qcc::StringToU32(extCmd.substr(sizeof(AgreeUnixFd) - 1), 0, -1));
 
             // step 4: client sends "EXTENSION_NEGOTIATE_VERSION <version>"
             rsp = NegotiateVersion;
             rsp += " " + qcc::U32ToString(ajn::GetNumericVersion());
         } else if (extCmd.find(AgreeVersion) == 0) {
             // step 7: client receives negotiated version from the client
-            // pre-2.5 daemons will not send this message, leaving endpoint.alljoynVersion with default value of 0
+            // pre-2.5 daemons will not send this message, leaving endpoint->alljoynVersion with default value of 0
             const uint32_t version = qcc::StringToU32(extCmd.substr(sizeof(AgreeVersion) - 1), 0, -1);
-            endpoint.alljoynVersion = version;
+            endpoint->GetFeatures().ajVersion = version;
 
-            // moving forward, any new steps in the SASL authentication process will go here
+            // step 8: Send the protocol version
+            // pre-3.1 clients will not send this message leaving endpoint.remoteProtocolVersion with default of 0
+            rsp = InformProtocolVersion;
+            rsp += " " + qcc::U32ToString(ALLJOYN_PROTOCOL_VERSION);
+        } else if (extCmd.find(InformProtocolVersion) == 0) {
+            // step 10: Store daemon's protocol version
+            remoteProtocolVersion = qcc::StringToU32(extCmd.substr(sizeof(InformProtocolVersion) - 1), 0, 0);
         }
     } else {
         // step 2: daemon receives "NEGOTIATE_UNIX_FD [<pid>]", sets options, and replies with "AGREE_UNIX_FD [<pid>]"
@@ -301,8 +335,8 @@ qcc::String EndpointAuth::SASLCallout(SASLEngine& sasl, const qcc::String& extCm
 #ifdef QCC_OS_GROUP_WINDOWS
             rsp += " " + qcc::U32ToString(qcc::GetPid());
 #endif
-            endpoint.features.handlePassing = true;
-            endpoint.processId = qcc::StringToU32(extCmd.substr(sizeof(NegotiateUnixFd) - 1), 0, -1);
+            endpoint->GetFeatures().handlePassing = true;
+            endpoint->GetFeatures().processId = qcc::StringToU32(extCmd.substr(sizeof(NegotiateUnixFd) - 1), 0, -1);
         } else if (extCmd.find(NegotiateVersion) == 0) {
             // step 5: daemon receives "EXTENSION_NEGOTIATE_VERSION <version>", negotiates lowest common version
             rsp = AgreeVersion;
@@ -310,8 +344,13 @@ qcc::String EndpointAuth::SASLCallout(SASLEngine& sasl, const qcc::String& extCm
 
             // step 6: daemon responds with "EXTENSION_AGREE_VERSION <min ver>"
             const uint32_t negotiatedVersion = std::min(clientVersion, ajn::GetNumericVersion());
-            endpoint.alljoynVersion = negotiatedVersion;
+            endpoint->GetFeatures().ajVersion = negotiatedVersion;
             rsp += " " + qcc::U32ToString(negotiatedVersion);
+        } else if (extCmd.find(InformProtocolVersion) == 0) {
+            // step 9: daemon stores client's ALLJOYN_PROTOCOL_VERSION and responds with its own ALLJOYN_PROTOCOL_VERSION
+            remoteProtocolVersion = qcc::StringToU32(extCmd.substr(sizeof(InformProtocolVersion) - 1), 0, 0);
+            rsp = InformProtocolVersion;
+            rsp += " " + qcc::U32ToString(ALLJOYN_PROTOCOL_VERSION);
         }
     }
     return rsp;
@@ -319,7 +358,8 @@ qcc::String EndpointAuth::SASLCallout(SASLEngine& sasl, const qcc::String& extCm
 
 QStatus EndpointAuth::Establish(const qcc::String& authMechanisms,
                                 qcc::String& authUsed,
-                                qcc::String& redirection)
+                                qcc::String& redirection,
+                                AuthListener* listener)
 {
     QStatus status = ER_OK;
     size_t numPushed;
@@ -328,6 +368,10 @@ QStatus EndpointAuth::Establish(const qcc::String& authMechanisms,
     qcc::String outStr;
 
     QCC_DbgPrintf(("EndpointAuth::Establish authMechanisms=\"%s\"", authMechanisms.c_str()));
+
+    if (listener) {
+        authListener.Set(listener);
+    }
 
     if (isAccepting) {
         SASLEngine sasl(bus, AuthMechanism::CHALLENGER, authMechanisms, NULL, authListener, this);
@@ -341,7 +385,7 @@ QStatus EndpointAuth::Establish(const qcc::String& authMechanisms,
              * Get the challenge
              */
             inStr.clear();
-            status = endpoint.GetSource().GetLine(inStr);
+            status = endpoint->GetSource().GetLine(inStr);
             if (status != ER_OK) {
                 QCC_LogError(status, ("Failed to read from stream"));
                 goto ExitEstablish;
@@ -361,7 +405,7 @@ QStatus EndpointAuth::Establish(const qcc::String& authMechanisms,
             /*
              * Send the response
              */
-            status = endpoint.GetSink().PushBytes((void*)(outStr.data()), outStr.length(), numPushed);
+            status = endpoint->GetSink().PushBytes((void*)(outStr.data()), outStr.length(), numPushed);
             if (status == ER_OK) {
                 QCC_DbgPrintf(("Sent %s", outStr.c_str()));
             } else {
@@ -372,9 +416,9 @@ QStatus EndpointAuth::Establish(const qcc::String& authMechanisms,
         /*
          * Wait for the hello message
          */
-        status = WaitHello();
+        status = WaitHello(authUsed);
     } else {
-        SASLEngine sasl(bus, AuthMechanism::RESPONDER, authMechanisms, NULL, authListener, endpoint.features.isBusToBus ? NULL : this);
+        SASLEngine sasl(bus, AuthMechanism::RESPONDER, authMechanisms, NULL, authListener, endpoint->GetFeatures().isBusToBus ? NULL : this);
         while (true) {
             status = sasl.Advance(inStr, outStr, state);
             if (status != ER_OK) {
@@ -384,7 +428,7 @@ QStatus EndpointAuth::Establish(const qcc::String& authMechanisms,
             /*
              * Send the response
              */
-            status = endpoint.GetSink().PushBytes((void*)(outStr.data()), outStr.length(), numPushed);
+            status = endpoint->GetSink().PushBytes((void*)(outStr.data()), outStr.length(), numPushed);
             if (status == ER_OK) {
                 QCC_DbgPrintf(("Sent %s", outStr.c_str()));
             } else {
@@ -412,7 +456,7 @@ QStatus EndpointAuth::Establish(const qcc::String& authMechanisms,
              * Get the challenge
              */
             inStr.clear();
-            status = endpoint.GetSource().GetLine(inStr);
+            status = endpoint->GetSource().GetLine(inStr);
             if (status != ER_OK) {
                 QCC_LogError(status, ("Failed to read from stream"));
                 goto ExitEstablish;
@@ -426,6 +470,7 @@ QStatus EndpointAuth::Establish(const qcc::String& authMechanisms,
 
 ExitEstablish:
 
+    authListener.Set(NULL);
 
     QCC_DbgPrintf(("Establish complete %s", QCC_StatusText(status)));
 

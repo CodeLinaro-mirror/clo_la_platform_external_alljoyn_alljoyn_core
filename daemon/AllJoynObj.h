@@ -24,6 +24,7 @@
 
 #include <qcc/platform.h>
 #include <vector>
+#include <map>
 
 #include <qcc/String.h>
 #include <qcc/StringUtil.h>
@@ -32,6 +33,7 @@
 #include <qcc/time.h>
 #include <qcc/SocketTypes.h>
 #include <qcc/Timer.h>
+#include <qcc/GUID.h>
 
 #include <alljoyn/BusObject.h>
 #include <alljoyn/Message.h>
@@ -53,7 +55,7 @@ class BusController;
  * for messages directed to the bus.
  */
 class AllJoynObj : public BusObject, public NameListener, public TransportListener, public qcc::AlarmListener {
-    friend class RemoteEndpoint;
+    friend class _RemoteEndpoint;
 
   public:
     /**
@@ -76,6 +78,20 @@ class AllJoynObj : public BusObject, public NameListener, public TransportListen
      * @return ER_OK if successful.
      */
     QStatus Init();
+
+    /**
+     * Stop AlljoynObj.
+     *
+     * @return ER_OK if successful.
+     */
+    QStatus Stop();
+
+    /**
+     * Join AlljoynObj.
+     *
+     * @return ER_OK if successful.
+     */
+    QStatus Join();
 
     /**
      * Called when object is successfully registered.
@@ -188,6 +204,22 @@ class AllJoynObj : public BusObject, public NameListener, public TransportListen
     void FindAdvertisedName(const InterfaceDescription::Member* member, Message& msg);
 
     /**
+     * Respond to a bus request to look for advertisements from remote AllJoyn instances over a set of specified transports.
+     *
+     * The input Message (METHOD_CALL) is expected to contain the following parameters:
+     *   namePrefix    string   A well-known name prefix that the caller wants to be notified of (via signal)
+     *                          when a remote Bus instance is found that advertises a name that matches the prefix.
+     *   transports    uint16   Transport bit mask
+     *
+     * The output Message (METHOD_REPLY) contains the following parameters:
+     *   resultCode   uint32   A ALLJOYN_FINDNAME_* reply code (see AllJoynStd.h)
+     *
+     * @param member  Member.
+     * @param msg     The incoming message.
+     */
+    void FindAdvertisedNameByTransport(const InterfaceDescription::Member* member, Message& msg);
+
+    /**
      * Respond to a bus request to cancel a previous (successful) FindName request.
      *
      * The input Message (METHOD_CALL) is expected to contain the following parameters:
@@ -200,6 +232,21 @@ class AllJoynObj : public BusObject, public NameListener, public TransportListen
      * @param msg     The incoming message.
      */
     void CancelFindAdvertisedName(const InterfaceDescription::Member* member, Message& msg);
+
+    /**
+     * Respond to a bus request to cancel a previous (successful) FindName request over a set of specified transports.
+     *
+     * The input Message (METHOD_CALL) is expected to contain the following parameters:
+     *   namePrefix    string   The well-known name prefix that was used in a successful call to FindName.
+     *   transports    uint16   Transport bit mask
+     *
+     * The output Message (METHOD_REPLY) contains the following parameters:
+     *   resultCode   uint32   A ALLJOYN_CANCELFINDNAME_* reply code (see AllJoynStd.h)
+     *
+     * @param member  Member.
+     * @param msg     The incoming message.
+     */
+    void CancelFindAdvertisedNameByTransport(const InterfaceDescription::Member* member, Message& msg);
 
     /**
      * Respond to a bus request to get a (streaming) file descritor for an existing session.
@@ -244,6 +291,66 @@ class AllJoynObj : public BusObject, public NameListener, public TransportListen
      * @param msg     The incoming message.
      */
     void AliasUnixUser(const InterfaceDescription::Member* member, Message& msg);
+
+    /**
+     * Set (add or replace) an advertised name alias for remote daemon guid.
+     *
+     * This method is used by SessionlessObj to tell AllJoynObj that JoinSession requests
+     * for unique names containing the given GUID / transport mask should be aliased with the
+     * given well-known name for the purpose of estabilishing a transport connection.
+     *
+     * @param guid       Short GUID string of remote daemon that advertised the name.
+     * @param mask       Transport used by remote daemon to advertise advName.
+     * @param advName    Well-known name advertised by remote daemon.
+     */
+    void SetAdvNameAlias(const qcc::String& guid, const TransportMask mask, const qcc::String& advName);
+
+    /**
+     * Handle event that the application/process is suspending on OS like WinRT.
+     * On Windows RT, an application is suspended when it becomes invisible after about
+     * 10 seconds and resumed when users bring it back to the foreground if not terminated.
+     * Upon the suspending event the daemon bundled with the Windows Store applcation has to release
+     * exclusive resources (eg., socket file descriptor and port); the bundled daemon re-aquires the
+     * resource when the application resumes.
+     *
+     * The input Message (METHOD_CALL) is expected to contain no parameters.
+     *
+     * The output Message (METHOD_REPLY) contains the following parameters:
+     *   resultCode   uint32   A ALLJOYN_ONAPPSUSPEND_* reply code (see AllJoynStd.h)
+     *
+     * @param member  Member.
+     * @param msg     The incoming message.
+     *
+     */
+    void OnAppSuspend(const InterfaceDescription::Member* member, Message& msg);
+
+    /**
+     * Handle event that the application/process is suspending on OS like WinRT.
+     * On Windows RT, an application is suspended when it becomes invisible after about
+     * 10 seconds and resumed when users bring it back to the foreground if not terminated.
+     * Upon the suspending event the daemon bundled with the Windows Store applcation has to release
+     * exclusive resources (eg., socket file descriptor and port); the bundled daemon re-aquires the
+     * resource when the application resumes.
+     *
+     * The input Message (METHOD_CALL) is expected to contain no parameters.
+     *
+     * The output Message (METHOD_REPLY) contains the following parameters:
+     *   resultCode   uint32   A ALLJOYN_ONAPPRESUME_* reply code (see AllJoynStd.h)
+     *
+     * @param member  Member.
+     * @param msg     The incoming message.
+     *
+     */
+    void OnAppResume(const InterfaceDescription::Member* member, Message& msg);
+
+    /**
+     * Method handler for org.alljoyn.Bus.CancelSessionlessMessage
+     *
+     * @param member    Interface member.
+     * @param msg       The incoming method call message.
+     *
+     */
+    void CancelSessionlessMessage(const InterfaceDescription::Member* member, Message& msg);
 
     /**
      * Add a new Bus-to-bus endpoint.
@@ -375,14 +482,11 @@ class AllJoynObj : public BusObject, public NameListener, public TransportListen
     /** Map of open connectSpecs to local endpoint name(s) that require the connection. */
     std::multimap<qcc::String, qcc::String> connectMap;
 
-    /** Map of active advertised names to requesting local endpoint name(s) */
+    /** Map of active advertised names to requesting local endpoint's permitted transport mask(s) and name(s) */
     std::multimap<qcc::String, std::pair<TransportMask, qcc::String> > advertiseMap;
 
-    /** Map of active discovery names to requesting local endpoint name(s) */
-    std::multimap<qcc::String, qcc::String> discoverMap;
-
-    /** Map of discovery names to forbidden transports (due to lack of permissions) of local endpoint */
-    std::multimap<qcc::String, std::pair<TransportMask, qcc::String> > transForbidMap;
+    /** Map of active discovery names to requesting local endpoint's permitted transport mask(s) and name(s) */
+    std::multimap<qcc::String, std::pair<TransportMask, qcc::String> > discoverMap;
 
     /** Map of discovered bus names (protected by discoverMapLock) */
     struct NameMapEntry {
@@ -413,16 +517,17 @@ class AllJoynObj : public BusObject, public NameListener, public TransportListen
         SessionPort sessionPort;
         SessionOpts opts;
         qcc::SocketFd fd;
-        RemoteEndpoint* streamingEp;
+        RemoteEndpoint streamingEp;
         std::vector<qcc::String> memberNames;
         bool isInitializing;
+        bool isRawReady;
         SessionMapEntry() :
             id(0),
             sessionPort(0),
             opts(),
             fd(-1),
-            streamingEp(NULL),
-            isInitializing(false) { }
+            isInitializing(false),
+            isRawReady(false) { }
     };
 
     typedef std::multimap<std::pair<qcc::String, SessionId>, SessionMapEntry> SessionMapType;
@@ -449,14 +554,16 @@ class AllJoynObj : public BusObject, public NameListener, public TransportListen
      */
     void SessionMapErase(SessionMapEntry& sme);
 
-    const qcc::GUID128& guid;                               /**< Global GUID of this daemon */
+    const qcc::GUID128& guid;                                  /**< Global GUID of this daemon */
 
     const InterfaceDescription::Member* exchangeNamesSignal;   /**< org.alljoyn.Daemon.ExchangeNames signal member */
     const InterfaceDescription::Member* detachSessionSignal;   /**< org.alljoyn.Daemon.DetachSession signal member */
 
-    std::map<qcc::String, VirtualEndpoint*> virtualEndpoints;  /**< Map of endpoints that reside behind a connected AllJoyn daemon */
+    std::map<qcc::String, VirtualEndpoint> virtualEndpoints;   /**< Map of endpoints that reside behind a connected AllJoyn daemon */
 
-    std::map<qcc::StringMapKey, RemoteEndpoint*> b2bEndpoints;    /**< Map of bus-to-bus endpoints that are connected to external daemons */
+    std::map<qcc::StringMapKey, RemoteEndpoint> b2bEndpoints;  /**< Map of bus-to-bus endpoints that are connected to external daemons */
+
+    std::multimap<qcc::String, std::pair<qcc::String, TransportMask> > advAliasMap;  /**< Map remote daemon guid/transport to advertised name alias */
 
     qcc::Timer timer;           /**< Timer object for reaping expired names */
 
@@ -536,7 +643,7 @@ class AllJoynObj : public BusObject, public NameListener, public TransportListen
      * @param src              Unique name of session joiner.
      * @param sessionHost      Unique name of sessionHost.
      * @param dest             Unique name of session creator.
-     * @param remoteB2BName    Unique name of directly connected (next hop) B2B endpoint.
+     * @param b2bEp            Directly connected (next hop) B2B endpoint.
      * @param remoteControllerName  Unique name of bus controller at next hop.
      * @param outgoingSessionId     SessionId to use for outgoing AttachSession message. Should
      *                              be 0 for newly created (non-multipoint) sessions.
@@ -551,7 +658,7 @@ class AllJoynObj : public BusObject, public NameListener, public TransportListen
                               const char* src,
                               const char* sessionHost,
                               const char* dest,
-                              const char* remoteB2BName,
+                              RemoteEndpoint& b2bEp,
                               const char* remoteControllerName,
                               SessionId outgoingSessionId,
                               const char* busAddr,
@@ -579,17 +686,17 @@ class AllJoynObj : public BusObject, public NameListener, public TransportListen
                               bool& isAccepted);
 
     /**
-     * Utility method used to invoke JoinSession on device local endpoint.
+     * Utility method used to send SessionJoined.
      *
      * @param sessionPort      SessionPort that received the join request.
      * @param sessionId        Id for new session (if accepted).
      * @param creatorName      Session creator unique name.
      * @param joinerName       Session joiner unique name.
      */
-    QStatus SendJoinSession(SessionPort sessionPort,
-                            SessionId sessionId,
-                            const char* joinerName,
-                            const char* creatorName);
+    QStatus SendSessionJoined(SessionPort sessionPort,
+                              SessionId sessionId,
+                              const char* joinerName,
+                              const char* creatorName);
 
     /**
      * Utility method used to send SessionLost signal to locally attached endpoint.
@@ -626,18 +733,17 @@ class AllJoynObj : public BusObject, public NameListener, public TransportListen
      * Add a virtual endpoint with a given unique name.
      *
      * @param uniqueName          The uniqueName of the virtual endpoint.
-     * @param busToBusEndpoint    The bus-to-bus endpoint that "owns" the virtual endpoint.
+     * @param b2bEpName           Unique name of bus-to-bus endpoint that "owns" the virtual endpoint.
      * @param changesMade         [OUT] Written to true of virtual endpoint was created (as opposed to already existing).
-     * @return The virtual endpoint.
      */
-    VirtualEndpoint& AddVirtualEndpoint(const qcc::String& uniqueName, RemoteEndpoint& busToBusEndpoint, bool* changesMade = NULL);
+    void AddVirtualEndpoint(const qcc::String& uniqueName, const qcc::String& b2bEpName, bool* changesMade = NULL);
 
     /**
      * Remove a virtual endpoint.
      *
-     * @param endpoint   The virtualEndpoint to be removed.
+     * @param uniqueName   The unique name of the virtualEndpoint to be removed.
      */
-    void RemoveVirtualEndpoint(VirtualEndpoint& endpoint);
+    void RemoveVirtualEndpoint(const qcc::String& uniqueName);
 
     /**
      * Find a virtual endpoint by its name.
@@ -645,7 +751,7 @@ class AllJoynObj : public BusObject, public NameListener, public TransportListen
      * @param uniqueName    The name of the endpoint to find.
      * @return The requested virtual endpoint or NULL if not found.
      */
-    VirtualEndpoint* FindVirtualEndpoint(const qcc::String& uniqueName);
+    VirtualEndpoint FindVirtualEndpoint(const qcc::String& uniqueName);
 
     /**
      * Internal bus-to-bus remote endpoint listener.
@@ -653,7 +759,7 @@ class AllJoynObj : public BusObject, public NameListener, public TransportListen
      *
      * @param ep   RemoteEndpoint that is exiting.
      */
-    void EndpointExit(RemoteEndpoint* ep);
+    void EndpointExit(RemoteEndpoint& ep);
 
     /**
      * Send signal that informs remote bus of names available on local daemon.
@@ -672,16 +778,33 @@ class AllJoynObj : public BusObject, public NameListener, public TransportListen
      * @param transports         Set of transports that should cancel the advertisment.
      * @return ER_OK if successful.
      */
-    QStatus ProcCancelAdvertise(const qcc::String& uniqueName, const qcc::String& advertiseName, TransportMask transportMask);
+    QStatus ProcCancelAdvertise(const qcc::String& uniqueName, const qcc::String& advertiseName, TransportMask transports);
 
     /**
      * Process a request to cancel discovery of a name prefix from a given (locally-connected) endpoint.
      *
-     * @param endpointName         Name of endpoint requesting end of advertising
+     * @param endpointName         Name of endpoint requesting end of discovery
      * @param namePrefix           Well-known name prefix to be removed from discovery list
+     * @param transports           Set of transports that should cancel the discovery.
      * @return ER_OK if successful.
      */
-    QStatus ProcCancelFindName(const qcc::String& endpointName, const qcc::String& namePrefix);
+    QStatus ProcCancelFindName(const qcc::String& endpointName, const qcc::String& namePrefix, TransportMask transports);
+
+    /**
+     * Process a request to discover a name prefix by a set of transports
+     *
+     * @param msg                  The incoming message
+     * @param isAnyTrans           True if to use transports included in TRANSPORT_ANY; if false the information of transport bits are part of the message
+     */
+    void ProcFindAdvertisedName(Message& msg, bool isAnyTrans);
+
+    /**
+     * Handle a request to cancel the discovery a name prefix by a set of transports
+     *
+     * @param msg                  The incoming message
+     * @param isAnyTrans           True if to use transports included in TRANSPORT_ANY; if false the information of transport bits are part of the message
+     */
+    void HandleCancelFindAdvertisedName(Message& msg, bool isAnyTrans);
 
     /**
      * Validate and normalize a transport specification string.  Given a
@@ -712,13 +835,6 @@ class AllJoynObj : public BusObject, public NameListener, public TransportListen
     QStatus ShutdownEndpoint(RemoteEndpoint& b2bEp, qcc::SocketFd& sockFd);
 
     /**
-     * Get a list of the currently advertised names
-     *
-     * @param names  A vector containing the advertised names.
-     */
-    void GetAdvertisedNames(std::vector<qcc::String>& names);
-
-    /**
      * Utility function used to clean up the session map when a session participant.
      * leaves a session.
      *
@@ -740,6 +856,14 @@ class AllJoynObj : public BusObject, public NameListener, public TransportListen
      * @param b2bEpName     B2B endpoint that vep must route through in order to be cleaned.
      */
     void RemoveSessionRefs(const qcc::String& vepName, const qcc::String& b2bEpName);
+
+    /**
+     * Remove entry from advertise alias map.
+     *
+     * @param name    Name to remove from advAliasMap.
+     * @param mask    Set of transports whose advertisement for name will be removed from alias map.
+     */
+    void CleanAdvAliasMap(const qcc::String& name, TransportMask mask);
 };
 
 }
