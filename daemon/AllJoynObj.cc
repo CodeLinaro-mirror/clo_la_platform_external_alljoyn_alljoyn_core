@@ -1644,6 +1644,8 @@ void AllJoynObj::RemoveSessionRefs(const char* epName, SessionId id)
 
     String epNameStr = endpoint->GetUniqueName();
     vector<pair<String, SessionId> > changedSessionMembers;
+    vector<SessionMapEntry> sessionsLost;
+
     SessionMapType::iterator it = sessionMap.begin();
     /* Look through sessionMap for entries matching id */
     while (it != sessionMap.end()) {
@@ -1677,12 +1679,11 @@ void AllJoynObj::RemoveSessionRefs(const char* epName, SessionId id)
                     SessionMapEntry tsme = it->second;
                     pair<String, SessionId> key = it->first;
                     if (!it->second.isInitializing) {
-                        sessionMap.erase(it);
+                        sessionMap.erase(it++);
+                    } else {
+                        ++it;
                     }
-                    ReleaseLocks();
-                    SendSessionLost(tsme);
-                    AcquireLocks();
-                    it = sessionMap.upper_bound(key);
+                    sessionsLost.push_back(tsme);
                 } else {
                     ++it;
                 }
@@ -1698,6 +1699,11 @@ void AllJoynObj::RemoveSessionRefs(const char* epName, SessionId id)
     while (csit != changedSessionMembers.end()) {
         SendMPSessionChanged(csit->second, epNameStr.c_str(), false, csit->first.c_str());
         csit++;
+    }
+    /* Send session lost signals */
+    vector<SessionMapEntry>::iterator slit = sessionsLost.begin();
+    while (slit != sessionsLost.end()) {
+        SendSessionLost(*slit++);
     }
 }
 
@@ -1722,6 +1728,7 @@ void AllJoynObj::RemoveSessionRefs(const String& vepName, const String& b2bEpNam
     }
 
     vector<pair<String, SessionId> > changedSessionMembers;
+    vector<SessionMapEntry> sessionsLost;
     SessionMapType::iterator it = sessionMap.begin();
     while (it != sessionMap.end()) {
         int count;
@@ -1762,12 +1769,11 @@ void AllJoynObj::RemoveSessionRefs(const String& vepName, const String& b2bEpNam
                     SessionMapEntry tsme = it->second;
                     pair<String, SessionId> key = it->first;
                     if (!it->second.isInitializing) {
-                        sessionMap.erase(it);
+                        sessionMap.erase(it++);
+                    } else {
+                        ++it;
                     }
-                    ReleaseLocks();
-                    SendSessionLost(tsme);
-                    AcquireLocks();
-                    it = sessionMap.upper_bound(key);
+                    sessionsLost.push_back(tsme);
                 } else {
                     ++it;
                 }
@@ -1783,6 +1789,11 @@ void AllJoynObj::RemoveSessionRefs(const String& vepName, const String& b2bEpNam
     while (csit != changedSessionMembers.end()) {
         SendMPSessionChanged(csit->second, vepName.c_str(), false, csit->first.c_str());
         csit++;
+    }
+    /* Send session lost signals */
+    vector<SessionMapEntry>::iterator slit = sessionsLost.begin();
+    while (slit != sessionsLost.end()) {
+        SendSessionLost(*slit++);
     }
 }
 
@@ -1997,7 +2008,7 @@ void AllJoynObj::SendMPSessionChanged(SessionId sessionId, const char* name, boo
     args[1].Set("s", name);
     args[2].Set("b", isAdd);
     QCC_DbgPrintf(("Sending MPSessionChanged(%u, %s, %s) to %s", sessionId, name, isAdd ? "true" : "false", dest));
-    QStatus status = Signal(dest, 0, *mpSessionChangedSignal, args, ArraySize(args));
+    QStatus status = Signal(dest, sessionId, *mpSessionChangedSignal, args, ArraySize(args));
     if (status != ER_OK) {
         QCC_LogError(status, ("Failed to send MPSessionChanged to %s", dest));
     }
@@ -2819,13 +2830,21 @@ void AllJoynObj::RemoveBusToBusEndpoint(RemoteEndpoint& endpoint)
     /* Remove any virtual endpoints associated with a removed bus-to-bus endpoint */
     map<qcc::String, VirtualEndpoint>::iterator it = virtualEndpoints.begin();
     while (it != virtualEndpoints.end()) {
+        String vepName = it->first;
+        /* Check if this virtual endpoint has a route through this bus-to-bus endpoint.
+         * If not, no cleanup is required for this virtual endpoint.
+         */
+        if (!it->second->CanUseRoute(endpoint)) {
+            it = virtualEndpoints.upper_bound(vepName);
+            continue;
+        }
         /* Clean sessionMap and report lost sessions */
 
         /*
          * Remove the sessionMap entries involving endpoint
          * This call must be made without holding locks since it can trigger LostSession callback
          */
-        String vepName = it->first;
+
         ReleaseLocks();
         RemoveSessionRefs(vepName, b2bEpName);
         AcquireLocks();
@@ -2838,6 +2857,7 @@ void AllJoynObj::RemoveBusToBusEndpoint(RemoteEndpoint& endpoint)
 
         /* Remove endpoint (b2b) reference from this vep */
         if (it->second->RemoveBusToBusEndpoint(endpoint)) {
+            /* The last b2b endpoint was removed from this vep. */
             String exitingEpName = it->second->GetUniqueName();
 
             /* Let directly connected daemons know that this virtual endpoint is gone. */
@@ -3129,7 +3149,8 @@ void AllJoynObj::NameChangedSignalHandler(const InterfaceDescription::Member* me
                 VirtualEndpoint vep = FindVirtualEndpoint(oldOwner.c_str());
                 if (vep->IsValid()) {
                     madeChanges = vep->CanUseRoute(bit->second);
-                    if (vep->RemoveBusToBusEndpoint(bit->second)) {
+                    if (madeChanges && vep->RemoveBusToBusEndpoint(bit->second)) {
+                        /* The last b2b endpoint was removed from this vep. */
                         String vepName = vep->GetUniqueName();
                         ReleaseLocks();
                         RemoveVirtualEndpoint(vepName);
@@ -3210,9 +3231,25 @@ void AllJoynObj::AddVirtualEndpoint(const qcc::String& uniqueName, const String&
     AcquireLocks();
     BusEndpoint tempEp = router.FindEndpoint(b2bEpName);
     RemoteEndpoint busToBusEndpoint = RemoteEndpoint::cast(tempEp);
+
+    map<qcc::String, VirtualEndpoint>::iterator it = virtualEndpoints.find(uniqueName);
+
+    /* If there is a VirtualEndpoint with the desired unique name in the virtualEndpoints map
+     * and its state is EP_STOPPING, it means that another thread is trying to remove this
+     * VirtualEndpoint (As a part of cleanup in AllJoynObj::RemoveBusToBusEndpoint or
+     * AllJoynObj::NameChangedSignalHandler.)
+     * In that case, wait for that thread to finish removing this virtual endpoint.
+     * Also, if the busToBusEndpoint becomes invalid, we just return.
+     */
+    while (busToBusEndpoint->IsValid() && it != virtualEndpoints.end() && it->second->IsStopping()) {
+        ReleaseLocks();
+        qcc::Sleep(10);
+        AcquireLocks();
+        it = virtualEndpoints.find(uniqueName);
+    }
+
     if (busToBusEndpoint->IsValid()) {
         VirtualEndpoint vep;
-        map<qcc::String, VirtualEndpoint>::iterator it = virtualEndpoints.find(uniqueName);
         if (it == virtualEndpoints.end()) {
             vep = VirtualEndpoint(uniqueName, busToBusEndpoint);
             /* Add new virtual endpoint */
@@ -3232,6 +3269,7 @@ void AllJoynObj::AddVirtualEndpoint(const qcc::String& uniqueName, const String&
     } else {
         ReleaseLocks();
     }
+
     if (wasAdded) {
         *wasAdded = added;
     }
@@ -3249,7 +3287,6 @@ void AllJoynObj::RemoveVirtualEndpoint(const String& vepName)
     if (it != virtualEndpoints.end()) {
         VirtualEndpoint vep = it->second;
         virtualEndpoints.erase(it);
-        vep->Invalidate();
         ReleaseLocks();
     } else {
         ReleaseLocks();
@@ -3295,6 +3332,7 @@ void AllJoynObj::NameOwnerChanged(const qcc::String& alias, const qcc::String* o
     if (!newOwner && (alias[0] == ':')) {
         AcquireLocks();
         vector<pair<String, SessionId> > changedSessionMembers;
+        vector<SessionMapEntry> sessionsLost;
         SessionMapType::iterator it = sessionMap.begin();
         while (it != sessionMap.end()) {
             if (it->first.first == alias) {
@@ -3346,12 +3384,11 @@ void AllJoynObj::NameOwnerChanged(const qcc::String& alias, const qcc::String* o
                     SessionMapEntry tsme = it->second;
                     pair<String, SessionId> key = it->first;
                     if (!it->second.isInitializing) {
-                        sessionMap.erase(it);
+                        sessionMap.erase(it++);
+                    } else {
+                        ++it;
                     }
-                    ReleaseLocks();
-                    SendSessionLost(tsme);
-                    AcquireLocks();
-                    it = sessionMap.upper_bound(key);
+                    sessionsLost.push_back(tsme);
                 } else {
                     ++it;
                 }
@@ -3366,6 +3403,11 @@ void AllJoynObj::NameOwnerChanged(const qcc::String& alias, const qcc::String* o
         while (csit != changedSessionMembers.end()) {
             SendMPSessionChanged(csit->second, alias.c_str(), false, csit->first.c_str());
             csit++;
+        }
+        /* Send session lost signals */
+        vector<SessionMapEntry>::iterator slit = sessionsLost.begin();
+        while (slit != sessionsLost.end()) {
+            SendSessionLost(*slit++);
         }
     }
 
@@ -3405,7 +3447,8 @@ void AllJoynObj::NameOwnerChanged(const qcc::String& alias, const qcc::String* o
             } else {
                 ++it;
             }
-            if (ER_OK != status) {
+            // if the endpoint is closing we don't don't expect the NameChanged signal to send
+            if (ER_OK != status && ER_BUS_ENDPOINT_CLOSING != status) {
                 QCC_LogError(status, ("Failed to send NameChanged"));
             }
         }
@@ -3690,7 +3733,9 @@ QStatus AllJoynObj::SendLostAdvertisedName(const String& name, TransportMask tra
         QStatus tStatus = Signal(it->second.c_str(), 0, *lostAdvNameSignal, args, ArraySize(args));
         if (ER_OK != tStatus) {
             status = (ER_OK == status) ? tStatus : status;
-            QCC_LogError(tStatus, ("Failed to send LostAdvertisedName to %s (name=%s)", it->second.c_str(), name.c_str()));
+            if (status != ER_BUS_NO_ROUTE) {
+                QCC_LogError(tStatus, ("Failed to send LostAdvertisedName to %s (name=%s)", it->second.c_str(), name.c_str()));
+            }
         }
         ++it;
     }

@@ -25,11 +25,11 @@
 static const char product[] = "AllJoyn Library";
 static const unsigned int architecture = 3;
 static const unsigned int apiLevel = 3;
-static const unsigned int release = 0;
+static const unsigned int release = 2;
 
 
-static const char version[] = "v3.3.0";
-static const char build[] = "AllJoyn Library v3.3.0 (Built Fri Apr 26 23:21:21 UTC 2013 by seabuild)";
+static const char version[] = "v3.3.2";
+static const char build[] = "AllJoyn Library v3.3.2 (Built Sat Jul 13 09:13:00 UTC 2013 by seabuild)";
 
 const char * ajn::GetVersion()
 {

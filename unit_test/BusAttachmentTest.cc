@@ -341,20 +341,25 @@ TEST_F(BusAttachmentTest, quiet_advertise_name)
 
     //Wait upto 2 seconds for the found name signal to complete.
     for (int i = 0; i < 200; ++i) {
-        qcc::Sleep(10);
         if (foundQuietAdvertisedName) {
             break;
         }
+        qcc::Sleep(10);
     }
     EXPECT_TRUE(foundQuietAdvertisedName);
 
     bus.CancelAdvertiseName("quiet@org.alljoyn.BusNode.test", TRANSPORT_ANY);
+    /*
+     * CancelAdvertiseName causes the "LostAdvertisedName" BusListener to be
+     * called.  The LostAdvertisedName sets the FountQuietAdvertisedName flag
+     * to false.
+     */
     //Wait upto 2 seconds for the found name signal to complete.
     for (int i = 0; i < 200; ++i) {
-        qcc::Sleep(10);
-        if (foundQuietAdvertisedName) {
+        if (!foundQuietAdvertisedName) {
             break;
         }
+        qcc::Sleep(10);
     }
     EXPECT_FALSE(foundQuietAdvertisedName);
     otherBus.UnregisterBusListener(testBusListener);
@@ -496,4 +501,20 @@ TEST_F(BusAttachmentTest, JoinSession) {
     EXPECT_TRUE(sessionAccepted);
     EXPECT_TRUE(sessionJoined);
     EXPECT_EQ(busSessionId, otherBusSessionId);
+}
+
+TEST_F(BusAttachmentTest, GetDBusProxyObj) {
+    ProxyBusObject dBusProxyObj(bus.GetDBusProxyObj());
+
+    MsgArg msgArg[2];
+    msgArg[0].Set("s", "org.alljoyn.test.BusAttachment");
+    msgArg[1].Set("u", DBUS_NAME_FLAG_ALLOW_REPLACEMENT | DBUS_NAME_FLAG_REPLACE_EXISTING | DBUS_NAME_FLAG_DO_NOT_QUEUE);
+    Message replyMsg(bus);
+
+    QStatus status = dBusProxyObj.MethodCall(ajn::org::freedesktop::DBus::WellKnownName, "RequestName", msgArg, 2, replyMsg);
+    EXPECT_EQ(ER_OK, status) << "  Actual Status: " << QCC_StatusText(status);
+
+    unsigned int requestNameResponce;
+    replyMsg->GetArg(0)->Get("u", &requestNameResponce);
+    EXPECT_EQ(DBUS_REQUEST_NAME_REPLY_PRIMARY_OWNER, requestNameResponce);
 }

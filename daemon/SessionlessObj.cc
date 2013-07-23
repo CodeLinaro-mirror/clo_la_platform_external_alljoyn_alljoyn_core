@@ -272,9 +272,9 @@ void SessionlessObj::AddRule(const qcc::String& epName, Rule& rule)
 
         if (!isDiscoveryStarted) {
             bus.EnableConcurrentCallbacks();
-            QStatus status = bus.FindAdvertisedName(findPrefix.c_str());
+            QStatus status = bus.FindAdvertisedNameByTransport(findPrefix.c_str(), TRANSPORT_ANY & ~TRANSPORT_ICE & ~TRANSPORT_LOCAL);
             if (status != ER_OK) {
-                QCC_LogError(status, ("FindAdvertisedName failed"));
+                QCC_LogError(status, ("FindAdvertisedNameByTransport failed"));
             } else {
                 isDiscoveryStarted = true;
             }
@@ -298,9 +298,9 @@ void SessionlessObj::RemoveRule(const qcc::String& epName, Rule& rule)
 
         if (isDiscoveryStarted && ruleCountMap.empty()) {
             bus.EnableConcurrentCallbacks();
-            QStatus status = bus.CancelFindAdvertisedName(findPrefix.c_str());
+            QStatus status = bus.CancelFindAdvertisedNameByTransport(findPrefix.c_str(), TRANSPORT_ANY & ~TRANSPORT_ICE & ~TRANSPORT_LOCAL);
             if (status != ER_OK) {
-                QCC_LogError(status, ("CancelFindAdvertisedName failed"));
+                QCC_LogError(status, ("CancelFindAdvertisedNameByTransport failed"));
             }
             isDiscoveryStarted = false;
         }
@@ -498,15 +498,24 @@ void SessionlessObj::NameOwnerChanged(const String& name,
             SessionlessObj* slObj = this;
             QStatus status = timer.AddAlarm(Alarm(zero, slObj));
             if (status != ER_OK) {
-                QCC_LogError(status, ("Timer::AddAlarm failed"));
+                /*
+                 * When daemon is closing the daemon will receive multiple error
+                 * because the timer is exiting.  print a high level debug message
+                 * not a log error since this is expected behaver and should not
+                 * be presented to the user if they don't want to see it.
+                 */
+                if (ER_TIMER_EXITING == status)
+                    QCC_DbgHLPrintf(("Timer::AddAlarm failed : %s", QCC_StatusText(status)));
+                else
+                    QCC_LogError(status, ("Timer::AddAlarm failed"));
             }
         }
 
         /* Stop discovery if nobody is looking for sessionless signals */
         if (isDiscoveryStarted && ruleCountMap.empty()) {
-            QStatus status = bus.CancelFindAdvertisedName(findPrefix.c_str());
+            QStatus status = bus.CancelFindAdvertisedNameByTransport(findPrefix.c_str(), TRANSPORT_ANY & ~TRANSPORT_ICE & ~TRANSPORT_LOCAL);
             if (status != ER_OK) {
-                QCC_LogError(status, ("CancelFindAdvertisedName failed"));
+                QCC_LogError(status, ("CancelFindAdvertisedNameByTransport failed"));
             }
             isDiscoveryStarted = false;
         }

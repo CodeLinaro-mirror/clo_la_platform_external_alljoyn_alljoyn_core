@@ -178,7 +178,7 @@ public ref class BusObject sealed {
     /// Reply to a method call.
     /// </summary>
     /// <param name="msg">The method call message</param>
-    /// <param name="args">The reply arguments (can be NULL)</param>
+    /// <param name="args">The reply arguments (NULL if no arguments)</param>
     /// <exception cref="Platform::COMException">
     /// HRESULT will contain the AllJoyn error status code for the error.
     /// - #ER_OK if successful
@@ -214,7 +214,7 @@ public ref class BusObject sealed {
     /// <summary>
     /// Send a signal.
     /// </summary>
-    /// <param name="destination">The unique or well-known bus name or the signal recipient (NULL for broadcast signals)</param>
+    /// <param name="destination">The unique or well-known bus name or the signal recipient (Empty string for broadcast signals)</param>
     /// <param name="sessionId">A unique SessionId for this AllJoyn session instance</param>
     /// <param name="signal">Interface member of signal being emitted.</param>
     /// <param name="args">The arguments for the signal (can be NULL)</param>

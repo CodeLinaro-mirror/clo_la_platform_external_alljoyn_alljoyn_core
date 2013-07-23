@@ -20,8 +20,6 @@ NOTE:
 
     This SDK works with the Microsoft Windows Runtime architecture, aka
     WinRT, and supports the new generation of Windows touch-screen devices.
-    Both x86-based CPUs (Microsoft Windows 8 Operating System) and
-    ARM CPUs (Microsoft Windows RT Operating System) are supported.
 
     This SDK does NOT work with Microsoft's Win32 architecture, used in
     traditional Windows desktops and servers. For that, see AllJoyn SDK for
@@ -47,5 +45,9 @@ Summary of files
 winRT/bin/AllJoyn.winmd         metadata file
 winRT/bin/AllJoyn.dll           assembly
 winRT/bin/AllJoyn.xml           API documentation (Intellisense)
+
+winRT/bin/AllJoyn.pdb           Debug symbols
+winRT/bin/AllJoyn.exp           special build support
+winRT/bin/AllJoyn.lib           special build support
 
 winRT/docs/AllJoyn.chm          stand-alone API documentation
